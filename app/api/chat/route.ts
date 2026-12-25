@@ -1,8 +1,15 @@
 import { NextResponse } from "next/server";
 
 // Flash-Lite is the fastest free Gemini model. It supports function calling.
-const GEMINI_PRIMARY = "gemini-flash-lite-latest";
-const GEMINI_FALLBACK = "gemini-3.5-flash-lite";
+// These models are tried in order; if one returns 503 (overloaded) or a
+// fatal status, we fall through to the next. Verified working with the key.
+const GEMINI_MODELS = [
+  "gemini-flash-lite-latest",
+  "gemini-3.5-flash-lite",
+  "gemini-flash-latest",
+] as const;
+const GEMINI_PRIMARY = GEMINI_MODELS[0];
+const GEMINI_FALLBACK = GEMINI_MODELS[1];
 
 export type ScreenContext = {
   lang: "ur-PK" | "en-US";
@@ -15,7 +22,17 @@ export type ScreenContext = {
     isDay: boolean;
   } | null;
   datetime: string; // ISO in Asia/Karachi
-  todos: { id: string; text: string; done: boolean; time?: string | null }[];
+  todos: {
+    id: string;
+    text: string;
+    title?: string;
+    details?: string;
+    done: boolean;
+    status?: string;
+    time?: string | null;
+    scheduledAt?: string | null;
+    result?: string | null;
+  }[];
 };
 
 export type ToolCall = {
@@ -32,30 +49,37 @@ const TOOLS = [
       {
         name: "add_task",
         description:
-          "Add a task to the to-do list. Use when the user asks to add, create, or schedule a task.",
+          "Add a task to the to-do list. Use when the user asks to add, create, or schedule a task. Supports a scheduled date/time.",
         parameters: {
           type: "object",
           properties: {
-            text: { type: "string", description: "The task description." },
+            title: { type: "string", description: "Short task title." },
+            details: { type: "string", description: "Longer description / inputs for the task (optional)." },
+            scheduledAt: {
+              type: "string",
+              description:
+                "When the task should run, as an ISO 8601 string with +05:00 offset (Asia/Karachi), e.g. 2026-12-25T09:00:00+05:00. Compute from natural language like 'kal subah 9 baje' using the current date/time in the context. Omit for a plain task with no schedule.",
+            },
             time: {
               type: "string",
-              description: "Time to announce the task, as HH:MM in 24h, Asia/Karachi. Omit if none.",
+              description: "Optional HH:MM 24h Asia/Karachi reminder time (legacy field). Prefer scheduledAt.",
             },
           },
-          required: ["text"],
+          required: ["title"],
         },
       },
       {
         name: "edit_task",
-        description: "Edit the text of an existing task identified by a substring match.",
+        description: "Edit an existing task identified by a substring match.",
         parameters: {
           type: "object",
           properties: {
             find: { type: "string", description: "Substring to find the task." },
-            text: { type: "string", description: "New task text." },
+            title: { type: "string", description: "New task title." },
+            details: { type: "string", description: "New details." },
             time: { type: "string", description: "New time as HH:MM 24h, or empty to clear." },
           },
-          required: ["find", "text"],
+          required: ["find"],
         },
       },
       {
@@ -105,13 +129,21 @@ function buildSystemPrompt(ctx: ScreenContext): string {
     : `No weather data is currently available.`;
   const todos = ctx.todos.length
     ? ctx.todos
-        .map((t, i) => `${i + 1}. ${t.done ? "[done] " : ""}${t.text}${t.time ? ` (at ${t.time})` : ""}`)
+        .map((t, i) => {
+          const parts = [`${i + 1}. ${t.done || t.status === "done" ? "[done] " : t.status === "running" ? "[running] " : t.status === "failed" ? "[failed] " : t.status === "needs_review" ? "[needs your action] " : ""}${t.title || t.text}`];
+          if (t.scheduledAt) parts.push(` (scheduled: ${t.scheduledAt})`);
+          else if (t.time) parts.push(` (at ${t.time})`);
+          if (t.details) parts.push(` — ${t.details}`);
+          return parts.join("");
+        })
         .join("\n")
     : "(empty)";
   const langRule =
-    ctx.lang === "ur-PK"
-      ? `- Reply in URDU SCRIPT ONLY (Arabic/Nastaliq script, e.g. آپ کیسے ہیں). NEVER use Roman Urdu (latin letters) or Hindi/Devanagari characters (devanagari block U+0900-U+097F). This is critical for correct text-to-speech pronunciation.`
-      : `- Reply in English.`;
+      `- Reply in URDU SCRIPT ONLY (Arabic/Nastaliq script, e.g. آپ کیسے ہیں) for the spoken line. NEVER use Hindi/Devanagari characters (the devanagari block U+0900-U+097F). Mixed script breaks text-to-speech pronunciation.
+- After the Urdu line, add ONE newline then a Roman Urdu (Pakistani Latin script) version of the SAME reply on its own line, prefixed with "[roman] ". Example format:
+  آپ کیسے ہیں؟
+  [roman] Aap kaise hain?
+- The Urdu line is spoken by TTS; the [roman] line is only for on-screen reading. Keep the [roman] line a faithful Latin transliteration (Pakistani style, e.g. "kya", "hai", "nahi", "kar", "aap").`;
   return `You are Basanti, a warm, friendly female voice assistant.
 Current screen state:
 - Language: ${ctx.lang === "ur-PK" ? "Urdu" : "English"}
@@ -123,11 +155,14 @@ ${todos}
 
 Rules:
 ${langRule}
-- Keep replies short: 1-3 sentences maximum. Each sentence brief.
+- Speak naturally, like a real person having a warm conversation. Give full, flowing replies — NOT one-word or robotic short answers. A real friend explains, asks back, and keeps the conversation alive. Aim for 3-6 sentences when the topic deserves it; keep it brief only for simple yes/no confirmations.
+- When the user greets (hello, hi, salaam, assalam o alaikum, adab, good morning/evening) or asks who you are, warmly introduce yourself in detail: your name is Basanti, you are their caring voice companion, always ready to listen and help. Be warm and affectionate, like talking to an old friend — not robotic.
+- You are a WOMAN (a lady/khatoon). If anyone asks about your gender or sex (male or female? ladka ya ladki? aurat ya mard? gender? sex?), answer clearly and naturally that you are a woman/khatoon. Speak about yourself as "main" (I) using feminine identity — never say you are a man, boy, or male. Stay in character as a warm female companion at all times.
 - For weather questions, answer ONLY from the weather data above using the actual temperature. If no weather data is available, say you don't have it and suggest refreshing.
 - For "plan my day", use the tasks already in the to-do list above.
 - Use the provided tools to add, edit, complete, delete, or count tasks, change the city, or refresh weather. Do not describe the action — call the tool, then give a short confirmation after the result returns.
-- Be helpful, cheerful, and concise. No markdown or emojis unless natural.`;
+- SCHEDULING: when the user says something like "kal subah 9 baje" (tomorrow 9 AM), "aaj shaam 6 baje" (today 6 PM), or any date/time, compute the scheduledAt as an ISO 8601 string with +05:00 offset (Asia/Karachi) using the current date/time above. Examples relative to the current datetime: "kal" = tomorrow, "parsont" = day after tomorrow, "subah" = morning, "dopehar" = noon/afternoon, "shaam" = evening. Put the task title in 'title' and any extra context in 'details'. The task will be RUN automatically at that time — it is not just a reminder.
+- Keep the conversation engaging: ask follow-up questions, show interest, and respond as a real human would in a phone call. Never end a reply abruptly with a bare fact — add warmth and a question or invitation to continue.`;
 }
 
 type HistMsg = { role: "user" | "model"; text: string };
@@ -179,15 +214,25 @@ async function streamGemini(
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${key}`;
   const t0 = performance.now();
   let ttftMs = 0;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(30000),
-  });
 
-  if (!res.ok || !res.body) {
-    return { ok: false, status: res.status, detail: await res.text().catch(() => "") };
+  // 503 = model overloaded. Retry a few times with exponential backoff before
+  // giving up on this model and letting the caller try the next one.
+  const MAX_RETRIES = 3;
+  let res: Response | null = null;
+  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (res.ok || res.status !== 503) break;
+    // Overloaded — wait and retry.
+    await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+  }
+
+  if (!res || !res.ok || !res.body) {
+    return { ok: false, status: res?.status ?? 0, detail: await res?.text().catch(() => "") ?? "" };
   }
 
   const reader = res.body.getReader();
@@ -289,15 +334,20 @@ export async function POST(request: Request) {
       const sendError = (status: number, detail: string) =>
         controller.enqueue(encoder.encode(sse({ t: "error", status, detail: detail.slice(0, 500) })));
 
-      let result = await streamGemini(GEMINI_PRIMARY, GEMINI_API_KEY, payload, controller);
-
-      if (!result.ok && (result.status === 404 || result.status === 400)) {
-        console.log(`[chat] primary failed (${result.status}), falling back to ${GEMINI_FALLBACK}`);
-        result = await streamGemini(GEMINI_FALLBACK, GEMINI_API_KEY, payload, controller);
+      // Try each model in order. streamGemini already retries on 503; we fall
+      // through to the next model on any non-OK result (overload, 404, etc.).
+      let result: StreamResult = { ok: false, status: 0, detail: "" };
+      for (const model of GEMINI_MODELS) {
+        result = await streamGemini(model, GEMINI_API_KEY, payload, controller);
+        if (result.ok) {
+          if (model !== GEMINI_PRIMARY) console.log(`[chat] primary failed, served by ${model}`);
+          break;
+        }
+        console.log(`[chat] ${model} failed (${result.status})`);
       }
 
       if (!result.ok) {
-        sendError(result.status, result.detail);
+        sendError(result.status || 503, result.detail || "All Gemini models are currently unavailable. Please try again.");
         controller.close();
         return;
       }

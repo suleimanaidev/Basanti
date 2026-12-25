@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="ur">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Basanti — 3D Demo</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    min-height: 100vh;
+    background:
+      radial-gradient(1100px 700px at 12% -8%, rgba(124,92,255,0.25), transparent 60%),
+      radial-gradient(900px 600px at 100% 0%, rgba(34,211,238,0.18), transparent 55%),
+      radial-gradient(800px 800px at 50% 120%, rgba(56,189,248,0.12), transparent 60%),
+      #070a1a;
+    display: grid;
+    place-items: center;
+    font-family: system-ui, -apple-system, sans-serif;
+    color: #e8ecff;
+    overflow: hidden;
+  }
+
+  .stage {
+    position: relative;
+    width: 520px;
+    height: 520px;
+    display: grid;
+    place-items: center;
+  }
+
+  /* === Floating 3D shapes around the character === */
+  .orb {
+    position: absolute;
+    border-radius: 50%;
+    pointer-events: none;
+  }
+  .orb--1 {
+    width: 26px; height: 26px;
+    top: 14%; left: 10%;
+    background: radial-gradient(circle at 30% 30%, #7dd3fc, #38bdf8 60%, #0ea5e9);
+    box-shadow: 0 0 18px rgba(56,189,248,0.7), inset -4px -4px 8px rgba(0,0,0,0.3);
+    animation: float-orb 5s ease-in-out infinite;
+  }
+  .orb--2 {
+    width: 18px; height: 18px;
+    top: 28%; right: 8%;
+    background: radial-gradient(circle at 30% 30%, #c4b5fd, #7c5cff 60%, #5b21b6);
+    box-shadow: 0 0 16px rgba(124,92,255,0.7), inset -3px -3px 6px rgba(0,0,0,0.3);
+    animation: float-orb 6s ease-in-out infinite reverse;
+    animation-delay: 0.5s;
+  }
+  .orb--3 {
+    width: 14px; height: 14px;
+    bottom: 24%; left: 14%;
+    background: radial-gradient(circle at 30% 30%, #f9a8d4, #e2589a 60%, #be185d);
+    box-shadow: 0 0 14px rgba(226,88,154,0.7), inset -2px -2px 5px rgba(0,0,0,0.3);
+    animation: float-orb 4.5s ease-in-out infinite;
+    animation-delay: 1s;
+  }
+  .orb--4 {
+    width: 20px; height: 20px;
+    bottom: 18%; right: 12%;
+    background: radial-gradient(circle at 30% 30%, #a5f3fc, #22d3ee 60%, #0891b2);
+    box-shadow: 0 0 16px rgba(34,211,238,0.7), inset -3px -3px 6px rgba(0,0,0,0.3);
+    animation: float-orb 5.5s ease-in-out infinite reverse;
+    animation-delay: 1.5s;
+  }
+  @keyframes float-orb {
+    0%, 100% { transform: translateY(0) translateX(0); }
+    50% { transform: translateY(-24px) translateX(8px); }
+  }
+
+  /* Wireframe cube — 3D rotating shape */
+  .cube {
+    position: absolute;
+    top: 8%; right: 18%;
+    width: 50px; height: 50px;
+    transform-style: preserve-3d;
+    animation: spin-cube 8s linear infinite;
+  }
+  .cube div {
+    position: absolute;
+    width: 50px; height: 50px;
+    border: 1.5px solid rgba(34,211,238,0.5);
+    background: rgba(34,211,238,0.04);
+  }
+  .cube .f-front { transform: translateZ(25px); }
+  .cube .f-back { transform: translateZ(-25px) rotateY(180deg); }
+  .cube .f-left { transform: rotateY(-90deg) translateZ(25px); }
+  .cube .f-right { transform: rotateY(90deg) translateZ(25px); }
+  .cube .f-top { transform: rotateX(90deg) translateZ(25px); }
+  .cube .f-bottom { transform: rotateX(-90deg) translateZ(25px); }
+  @keyframes spin-cube {
+    from { transform: rotateX(0) rotateY(0); }
+    to { transform: rotateX(360deg) rotateY(360deg); }
+  }
+
+  /* Holographic rings */
+  .ring {
+    position: absolute;
+    border-radius: 50%;
+    border: 1px dashed rgba(124,92,255,0.4);
+    pointer-events: none;
+  }
+  .ring--1 { width: 300px; height: 300px; animation: spin-ring 12s linear infinite; }
+  .ring--2 { width: 360px; height: 360px; border-color: rgba(34,211,238,0.3); animation: spin-ring 16s linear infinite reverse; }
+  .ring--3 { width: 420px; height: 420px; border-color: rgba(56,189,248,0.2); animation: spin-ring 20s linear infinite; }
+  @keyframes spin-ring { to { transform: rotate(360deg); } }
+
+  /* Glow halo behind head */
+  .halo {
+    position: absolute;
+    width: 280px; height: 280px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(124,92,255,0.35), transparent 65%);
+    filter: blur(20px);
+    animation: halo-pulse 4s ease-in-out infinite;
+  }
+  @keyframes halo-pulse {
+    0%, 100% { opacity: 0.6; transform: scale(1); }
+    50% { opacity: 1; transform: scale(1.08); }
+  }
+
+  /* Scan line sweeping over the face */
+  .scan {
+    position: absolute;
+    width: 240px; height: 240px;
+    border-radius: 50%;
+    overflow: hidden;
+    pointer-events: none;
+  }
+  .scan::after {
+    content: "";
+    position: absolute;
+    left: 0; right: 0;
+    height: 30px;
+    background: linear-gradient(180deg, transparent, rgba(34,211,238,0.25), transparent);
+    animation: scan-move 3.5s ease-in-out infinite;
+  }
+  @keyframes scan-move {
+    0% { top: -30px; }
+    100% { top: 240px; }
+  }
+
+  .label {
+    position: absolute;
+    bottom: -50px;
+    text-align: center;
+    width: 100%;
+    font-size: 0.85rem;
+    letter-spacing: 1px;
+    color: rgba(34,211,238,0.8);
+    text-shadow: 0 0 10px rgba(34,211,238,0.5);
+  }
+  .label small { display: block; color: rgba(232,236,255,0.4); font-size: 0.7rem; margin-top: 4px; }
+</style>
+</head>
+<body>
+
+<div class="stage">
+  <!-- holographic rings -->
+  <div class="ring ring--3"></div>
+  <div class="ring ring--2"></div>
+  <div class="ring ring--1"></div>
+
+  <!-- glow halo -->
+  <div class="halo"></div>
+
+  <!-- floating 3D orbs -->
+  <div class="orb orb--1"></div>
+  <div class="orb orb--2"></div>
+  <div class="orb orb--3"></div>
+  <div class="orb orb--4"></div>
+
+  <!-- wireframe 3D cube -->
+  <div class="cube">
+    <div class="f-front"></div>
+    <div class="f-back"></div>
+    <div class="f-left"></div>
+    <div class="f-right"></div>
+    <div class="f-top"></div>
+    <div class="f-bottom"></div>
+  </div>
+
+  <!-- scan line -->
+  <div class="scan"></div>
+
+  <!-- ===== Basanti portrait (realistic SVG with flying hair) ===== -->
+  <svg width="360" height="420" viewBox="0 0 320 400" style="position:relative;z-index:5">
+    <defs>
+      <!-- realistic skin 3D gradient -->
+      <radialGradient id="d-skin" cx="42%" cy="34%" r="72%">
+        <stop offset="0%" stop-color="#ffe6cc"/>
+        <stop offset="35%" stop-color="#f4c8a0"/>
+        <stop offset="70%" stop-color="#d99a6c"/>
+        <stop offset="100%" stop-color="#a8714a"/>
+      </radialGradient>
+      <!-- face volumetric shade (light top-left, deep shadow right) -->
+      <radialGradient id="d-face-shade" cx="36%" cy="30%" r="80%">
+        <stop offset="0%" stop-color="#fff5e8" stop-opacity="0.55"/>
+        <stop offset="30%" stop-color="#f4c8a0" stop-opacity="0"/>
+        <stop offset="70%" stop-color="#8a5a34" stop-opacity="0.35"/>
+        <stop offset="100%" stop-color="#5a3818" stop-opacity="0.55"/>
+      </radialGradient>
+      <!-- hair gradient -->
+      <linearGradient id="d-hair" x1="0.3" y1="0" x2="0.7" y2="1">
+        <stop offset="0%" stop-color="#3a2620"/>
+        <stop offset="30%" stop-color="#241a1a"/>
+        <stop offset="100%" stop-color="#0e0606"/>
+      </linearGradient>
+      <linearGradient id="d-hair-shine" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#9a7a60" stop-opacity="0.85"/>
+        <stop offset="45%" stop-color="#5a3e2e" stop-opacity="0.15"/>
+        <stop offset="100%" stop-color="#241a1a" stop-opacity="0"/>
+      </linearGradient>
+      <!-- iris with realistic depth -->
+      <radialGradient id="d-iris" cx="50%" cy="35%" r="55%">
+        <stop offset="0%" stop-color="#7a5a30"/>
+        <stop offset="35%" stop-color="#4a3018"/>
+        <stop offset="75%" stop-color="#2a1808"/>
+        <stop offset="100%" stop-color="#0a0402"/>
+      </radialGradient>
+      <!-- lips with volume -->
+      <linearGradient id="d-lip" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#ee6878"/>
+        <stop offset="45%" stop-color="#c83850"/>
+        <stop offset="100%" stop-color="#8e2030"/>
+      </linearGradient>
+      <!-- garment -->
+      <linearGradient id="d-top" x1="0" y1="0" x2="0.5" y2="1">
+        <stop offset="0%" stop-color="#9b6cf0"/>
+        <stop offset="50%" stop-color="#7c3aed"/>
+        <stop offset="100%" stop-color="#3a1470"/>
+      </linearGradient>
+      <linearGradient id="d-shoulder" x1="0.3" y1="0" x2="0.7" y2="1">
+        <stop offset="0%" stop-color="#818cf8"/>
+        <stop offset="55%" stop-color="#6366f1"/>
+        <stop offset="100%" stop-color="#2e328a"/>
+      </linearGradient>
+      <radialGradient id="d-cheek" cx="50%" cy="50%" r="50%">
+        <stop offset="0%" stop-color="#f48fb1" stop-opacity="0.45"/>
+        <stop offset="100%" stop-color="#f48fb1" stop-opacity="0"/>
+      </radialGradient>
+      <!-- soft skin highlight bloom -->
+      <radialGradient id="d-glow-skin" cx="50%" cy="40%" r="50%">
+        <stop offset="0%" stop-color="#fff0dc" stop-opacity="0.3"/>
+        <stop offset="100%" stop-color="#fff0dc" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+
+    <!-- shoulders / garment -->
+    <path d="M40 372 C 48 308, 96 278, 160 278 C 224 278, 272 308, 280 372 Z" fill="url(#d-shoulder)"/>
+    <path d="M76 372 C 88 316, 116 292, 160 292 C 204 292, 232 316, 244 372 Z" fill="url(#d-top)"/>
+    <path d="M136 288 C 148 304, 172 304, 184 288" fill="none" stroke="#a5b4fc" stroke-width="3" stroke-linecap="round"/>
+    <path d="M250 360 C 266 356, 276 362, 280 372 L 252 372 Z" fill="#e2589a" opacity="0.85"/>
+
+    <!-- neck + shadow -->
+    <path d="M140 250 C 150 266, 170 266, 180 250 L 180 284 L 140 284 Z" fill="url(#d-skin)"/>
+    <ellipse cx="160" cy="268" rx="24" ry="9" fill="#7a4a28" opacity="0.4"/>
+    <!-- neck side shadow -->
+    <path d="M178 252 L 180 284 L 172 284 C 176 270, 176 260, 178 252 Z" fill="#7a4a28" opacity="0.25"/>
+
+    <!-- ===== FLYING HAIR (back layer — dramatic flowing strands) ===== -->
+    <g class="hair-back-fly">
+      <!-- main hair mass behind head -->
+      <path d="M78 184 C 66 114, 102 56, 160 56 C 218 56, 254 114, 242 184 C 258 234, 252 268, 226 292 L 94 292 C 68 268, 62 234, 78 184 Z" fill="url(#d-hair)"/>
+      <!-- dramatic flowing strands — left side (animated) -->
+      <path class="strand strand-l1" d="M78 190 C 58 250, 62 310, 76 372 C 66 322, 66 270, 82 220 Z" fill="url(#d-hair)"/>
+      <path class="strand strand-l2" d="M92 200 C 80 270, 84 340, 98 372 C 88 320, 90 250, 102 210 Z" fill="url(#d-hair)" opacity="0.85"/>
+      <path class="strand strand-l3" d="M104 210 C 96 280, 100 350, 112 372 C 104 330, 104 260, 114 220 Z" fill="url(#d-hair)" opacity="0.7"/>
+      <!-- dramatic flowing strands — right side (animated) -->
+      <path class="strand strand-r1" d="M242 190 C 262 250, 258 310, 244 372 C 254 322, 254 270, 238 220 Z" fill="url(#d-hair)"/>
+      <path class="strand strand-r2" d="M228 200 C 240 270, 236 340, 222 372 C 232 320, 230 250, 218 210 Z" fill="url(#d-hair)" opacity="0.85"/>
+      <path class="strand strand-r3" d="M216 210 C 224 280, 220 350, 208 372 C 216 330, 216 260, 206 220 Z" fill="url(#d-hair)" opacity="0.7"/>
+      <!-- hair shine streaks -->
+      <path d="M116 84 C 134 68, 152 62, 170 64 C 154 74, 144 86, 134 102 C 128 94, 122 88, 116 84 Z" fill="url(#d-hair-shine)" opacity="0.85"/>
+      <path d="M190 70 C 206 74, 220 86, 230 104 C 222 96, 210 88, 196 84 C 196 78, 194 74, 190 70 Z" fill="url(#d-hair-shine)" opacity="0.5"/>
+    </g>
+
+    <!-- ===== FACE (realistic portrait) ===== -->
+    <ellipse cx="160" cy="168" rx="62" ry="72" fill="url(#d-skin)"/>
+    <!-- 3D volumetric face shading -->
+    <ellipse cx="160" cy="168" rx="62" ry="72" fill="url(#d-face-shade)"/>
+    <!-- soft skin highlight bloom -->
+    <ellipse cx="148" cy="140" rx="30" ry="22" fill="url(#d-glow-skin)"/>
+    <!-- jaw/cheek shadow for depth -->
+    <ellipse cx="196" cy="190" rx="32" ry="48" fill="#5a3818" opacity="0.2"/>
+    <!-- temple shadow -->
+    <ellipse cx="206" cy="158" rx="16" ry="28" fill="#7a4a28" opacity="0.18"/>
+    <!-- forehead highlight -->
+    <ellipse cx="146" cy="132" rx="26" ry="18" fill="#fff5e8" opacity="0.25"/>
+    <!-- cheekbone highlight -->
+    <ellipse cx="134" cy="180" rx="10" ry="6" fill="#fff5e8" opacity="0.2"/>
+
+    <!-- front hair — bangs with center part + side sweep -->
+    <path d="M104 152 C 100 108, 128 72, 160 72 C 192 72, 220 108, 216 152 C 204 132, 184 124, 160 124 C 136 124, 116 132, 104 152 Z" fill="url(#d-hair)"/>
+    <!-- bangs side sweep (asymmetric, more natural) -->
+    <path d="M104 152 C 108 128, 124 110, 142 104 C 130 120, 122 138, 118 156 C 114 154, 108 152, 104 152 Z" fill="url(#d-hair)"/>
+    <path d="M118 96 C 136 84, 154 80, 172 84 C 156 94, 146 106, 138 120 C 132 110, 126 102, 118 96 Z" fill="url(#d-hair-shine)" opacity="0.6"/>
+    <path d="M160 72 L 160 122" stroke="#000" stroke-width="1.4" opacity="0.4"/>
+    <path d="M104 152 Q 160 140, 216 152" fill="none" stroke="#160f0f" stroke-width="2" opacity="0.5"/>
+
+    <!-- eyebrows (natural arch, tapered) -->
+    <path d="M118 146 Q 136 138, 156 146" fill="none" stroke="#1a0e08" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="M164 146 Q 184 138, 202 146" fill="none" stroke="#1a0e08" stroke-width="3.2" stroke-linecap="round"/>
+
+    <!-- eyes — soulful realistic with depth -->
+    <g>
+      <!-- upper eyelid shadow -->
+      <path d="M126 162 Q 138 156, 150 162" fill="none" stroke="#7a4a28" stroke-width="2.5" opacity="0.4"/>
+      <path d="M170 162 Q 182 156, 194 162" fill="none" stroke="#7a4a28" stroke-width="2.5" opacity="0.4"/>
+      <!-- eye whites -->
+      <ellipse cx="138" cy="170" rx="9" ry="11" fill="#fefcf8" stroke="#1a0e08" stroke-width="1.2"/>
+      <ellipse cx="182" cy="170" rx="9" ry="11" fill="#fefcf8" stroke="#1a0e08" stroke-width="1.2"/>
+      <!-- iris with depth -->
+      <circle cx="139" cy="170" r="5" fill="url(#d-iris)"/>
+      <circle cx="181" cy="170" r="5" fill="url(#d-iris)"/>
+      <!-- pupil -->
+      <circle cx="139" cy="170" r="2.2" fill="#0a0402"/>
+      <circle cx="181" cy="170" r="2.2" fill="#0a0402"/>
+      <!-- cornea shine (large + small = realistic wet eye) -->
+      <circle cx="141" cy="167" r="1.6" fill="#fff" opacity="0.95"/>
+      <circle cx="183" cy="167" r="1.6" fill="#fff" opacity="0.95"/>
+      <circle cx="137" cy="172" r="0.7" fill="#fff" opacity="0.6"/>
+      <circle cx="179" cy="172" r="0.7" fill="#fff" opacity="0.6"/>
+      <!-- lower eyelash hint -->
+      <path d="M132 176 Q 138 178, 144 176" fill="none" stroke="#3a2410" stroke-width="0.8" opacity="0.5"/>
+      <path d="M176 176 Q 182 178, 188 176" fill="none" stroke="#3a2410" stroke-width="0.8" opacity="0.5"/>
+    </g>
+
+    <!-- nose — realistic 3D bridge + tip + nostrils -->
+    <!-- bridge highlight (subtle column of light) -->
+    <path d="M160 168 L 157 188" stroke="#fff0dc" stroke-width="2" opacity="0.5" stroke-linecap="round"/>
+    <!-- bridge shadow (side) -->
+    <path d="M162 168 L 164 188" stroke="#7a4a28" stroke-width="1.5" opacity="0.3" stroke-linecap="round"/>
+    <!-- nose tip -->
+    <ellipse cx="159" cy="192" rx="5" ry="4" fill="#eebc92"/>
+    <!-- nostrils -->
+    <ellipse cx="155" cy="194" rx="2.8" ry="2" fill="#5a3818" opacity="0.5"/>
+    <ellipse cx="163" cy="194" rx="2.8" ry="2" fill="#5a3818" opacity="0.5"/>
+    <!-- nose underside shadow -->
+    <path d="M154 194 Q 159 196, 164 194" fill="none" stroke="#7a4a28" stroke-width="1" opacity="0.35"/>
+
+    <!-- cheeks (soft blush) -->
+    <circle cx="126" cy="190" r="13" fill="url(#d-cheek)"/>
+    <circle cx="194" cy="190" r="13" fill="url(#d-cheek)"/>
+
+    <!-- lips — realistic with full volume + cupid's bow + highlight -->
+    <!-- upper lip -->
+    <path d="M142 208 Q 152 202, 160 206 Q 168 202, 178 208 Q 168 210, 160 209 Q 152 210, 142 208 Z" fill="url(#d-lip)"/>
+    <!-- lower lip (fuller) -->
+    <path d="M142 208 Q 152 218, 160 217 Q 168 218, 178 208 Q 168 212, 160 211 Q 152 212, 142 208 Z" fill="url(#d-lip)"/>
+    <!-- lip highlight (glossy) -->
+    <ellipse cx="160" cy="210" rx="10" ry="2" fill="#f48fa8" opacity="0.4"/>
+    <!-- lip parting line -->
+    <path d="M142 208 Q 160 211, 178 208" fill="none" stroke="#6e1828" stroke-width="0.8" opacity="0.5"/>
+
+    <!-- ===== Headset (sleek futuristic) ===== -->
+    <path d="M112 120 C 134 92, 186 92, 208 120" fill="none" stroke="#1a1018" stroke-width="5.5" stroke-linecap="round"/>
+    <path d="M113 118 C 135 91, 185 91, 207 118" fill="none" stroke="rgba(255,255,255,0.2)" stroke-width="1.5" stroke-linecap="round"/>
+    <circle cx="112" cy="124" r="4.5" fill="#1a1018"/>
+    <circle cx="208" cy="124" r="4.5" fill="#1a1018"/>
+    <!-- earcup glow accents -->
+    <circle cx="112" cy="124" r="2" fill="#22d3ee" opacity="0.8"/>
+    <circle cx="208" cy="124" r="2" fill="#22d3ee" opacity="0.8"/>
+    <!-- boom arm + mic -->
+    <path d="M208 128 C 224 156, 228 184, 216 208" fill="none" stroke="#1a1018" stroke-width="3.8" stroke-linecap="round"/>
+    <circle cx="216" cy="210" r="7" fill="#e2589a" style="filter:drop-shadow(0 0 6px rgba(226,88,154,0.9))"/>
+    <circle cx="216" cy="210" r="2.5" fill="#fff" opacity="0.7"/>
+
+    <!-- neon rim light around face (holographic edge glow) -->
+    <ellipse cx="160" cy="168" rx="62" ry="72" fill="none" stroke="rgba(34,211,238,0.3)" stroke-width="1.8" style="filter:drop-shadow(0 0 8px rgba(34,211,238,0.5))"/>
+    <!-- secondary purple rim -->
+    <ellipse cx="160" cy="168" rx="64" ry="74" fill="none" stroke="rgba(124,92,255,0.15)" stroke-width="1" />
+  </svg>
+
+  <div class="label">
+    BASANTI — 3D DEMO
+    <small>Flying hair · 3D orbs · holographic rings · scan line</small>
+  </div>
+</div>
+
+<style>
+  /* Flying hair animation — dramatic flowing strands */
+  .strand {
+    transform-origin: top center;
+    animation: hair-wave 2.8s ease-in-out infinite;
+  }
+  .strand-l1 { animation-delay: 0s; }
+  .strand-l2 { animation-delay: 0.3s; animation-duration: 3.2s; }
+  .strand-l3 { animation-delay: 0.15s; animation-duration: 3.6s; }
+  .strand-r1 { animation-delay: 0.1s; animation-direction: reverse; }
+  .strand-r2 { animation-delay: 0.4s; animation-duration: 3.2s; animation-direction: reverse; }
+  .strand-r3 { animation-delay: 0.25s; animation-duration: 3.6s; animation-direction: reverse; }
+  @keyframes hair-wave {
+    0%, 100% { transform: rotate(-4deg) translateY(0) skewX(0deg); }
+    33% { transform: rotate(2deg) translateY(-6px) skewX(2deg); }
+    66% { transform: rotate(5deg) translateY(-3px) skewX(-2deg); }
+  }
+
+  /* whole character gentle breathing/float */
+  svg { animation: char-float 6s ease-in-out infinite; }
+  @keyframes char-float {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-8px); }
+  }
+</style>
+
+</body>
+</html>
