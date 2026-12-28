@@ -1,6 +1,6 @@
 "use client";
 
-export type TaskStatus = "pending" | "running" | "done" | "failed" | "needs_review";
+export type TaskStatus = "pending" | "running" | "done" | "failed" | "needs_review" | "missed";
 
 export type Todo = {
   id: string;

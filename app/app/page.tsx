@@ -3,24 +3,62 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
-import type { AvatarState } from "@/components/BasantiAvatar";
+import type { AvatarState, FaceOverride } from "@/components/BasantiAvatar";
+import BasantiAvatar from "@/components/BasantiAvatar";
+import TechOverlay from "@/components/TechOverlay";
 import { SpeakQueue } from "@/lib/speak-queue";
-import { fetchWeather, weatherLabel, type Weather } from "@/lib/weather";
+import { fetchWeather, type Weather } from "@/lib/weather";
 import { loadTodos, saveTodos, newTodo, newScheduledTodo, type Todo, type TaskStatus } from "@/lib/todos";
-
-// Lazy-load the canvas avatar + overlay so the dashboard shell renders first.
-const BasantiAvatar = dynamic(() => import("@/components/BasantiAvatar"), {
-  loading: () => <div className="avatar-skeleton" style={{ width: 150, height: 150 }} />,
+// Side widgets are code-split and loaded after the main screen paints.
+const ToolsPanel = dynamic(() => import("@/components/widgets/ToolsPanel"), {
+  ssr: false,
+  loading: () => <div className="skeleton flex-1 min-h-[180px]" aria-hidden="true" />,
 });
-const TechOverlay = dynamic(() => import("@/components/TechOverlay"));
+const ClockCard = dynamic(() => import("@/components/widgets/ClockCard"), {
+  ssr: false,
+  loading: () => <div className="skeleton h-20 shrink-0" aria-hidden="true" />,
+});
+const WeatherCard = dynamic(() => import("@/components/widgets/WeatherCard"), {
+  ssr: false,
+  loading: () => <div className="skeleton h-[132px] shrink-0" aria-hidden="true" />,
+});
+const TodoCard = dynamic(() => import("@/components/widgets/TodoCard"), {
+  ssr: false,
+  loading: () => <div className="skeleton flex-1 min-h-[180px]" aria-hidden="true" />,
+});
+
+// Run non-critical work after the main screen has painted (idle or fallback).
+function afterMainScreen(cb: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  let cancelled = false;
+  const run = () => {
+    if (!cancelled) cb();
+  };
+  const ric = (window as unknown as { requestIdleCallback?: (fn: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+  const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+  if (ric) {
+    const id = ric(run, { timeout: 1200 });
+    return () => {
+      cancelled = true;
+      cic?.(id);
+    };
+  }
+  const id = window.setTimeout(run, 250);
+  return () => {
+    cancelled = true;
+    window.clearTimeout(id);
+  };
+}
+// Direct imports (NOT next/dynamic) — Next 16 + Turbopack prefetch breaks with
+// dynamic() wrappers ("module factory is not available").
 import {
   loadThreads, saveThreads, newThread, titleFromFirst,
   loadActiveThreadId, saveActiveThreadId,
   type Thread, type Msg,
 } from "@/lib/threads";
 import {
-  karachiISO, runScheduledTask, overdueTasks,
-  type SchedulerCallbacks,
+  karachiISO, runScheduledTask, overdueTasks, markMissedOnLoad,
+  type SchedulerCallbacks, type TaskApiResult,
 } from "@/lib/scheduler";
 
 type Lang = "ur-PK" | "en-US";
@@ -98,22 +136,6 @@ function hasDevanagari(s: string): boolean {
   return /[\u0900-\u097F]/.test(s);
 }
 
-const AI_TOOLS: { label: string; icon: string; prompt: string }[] = [
-  { label: "Summarize", icon: "✦", prompt: "Summarize the following in 2 short sentences: " },
-  { label: "Translate", icon: "⇄", prompt: "Translate this to Urdu and English: " },
-  { label: "Write", icon: "✎", prompt: "Write a short, friendly draft for: " },
-  { label: "Analyze", icon: "◈", prompt: "Analyze this briefly: " },
-  { label: "Code", icon: "</>", prompt: "Give a short code snippet with explanation for: " },
-  { label: "Explain", icon: "?", prompt: "Explain this simply in plain language: " },
-];
-
-const SHORTCUTS: { label: string; icon: string; prompt: string }[] = [
-  { label: "Meeting Summary", icon: "▤", prompt: "Summarize my meeting notes into key points and action items: " },
-  { label: "Email Draft", icon: "✉", prompt: "Draft a short, polite email about: " },
-  { label: "Study Helper", icon: "※", prompt: "Explain this topic simply for studying: " },
-  { label: "Plan My Day", icon: "▦", prompt: "Help me plan my day around my current tasks." },
-];
-
 export default function Home() {
   // This route is protected by proxy.ts; reaching here means the user is
   // authenticated. unlocked stays true so existing effects that gate on it
@@ -130,6 +152,8 @@ export default function Home() {
   const [avatarPulse, setAvatarPulse] = useState<"done" | "error" | null>(null);
   // Live audio amplitude (0..1) driving Basanti's mouth while speaking.
   const [amplitude, setAmplitude] = useState(0);
+  // Temporary "Test face" override (cycles blink -> half -> open -> off).
+  const [testFace, setTestFace] = useState<FaceOverride | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const rafAmplitudeRef = useRef<number>(0);
   const [text, setText] = useState("");
@@ -153,7 +177,9 @@ export default function Home() {
   const [renameVal, setRenameVal] = useState("");
   // Mobile panel toggles.
   const [showThreads, setShowThreads] = useState(false);
-  const [showTodo, setShowTodo] = useState(false);
+  const [showTodo, setShowTodo] = useState(true);
+  // Collapse the right chat panel into a slim rail (desktop).
+  const [chatCollapsed, setChatCollapsed] = useState(false);
 
   const recognitionRef = useRef<any>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -185,17 +211,21 @@ export default function Home() {
   const threadsRef = useRef<Thread[]>([]);
   const activeThreadIdRef = useRef<string | null>(null);
   const schedulerRunningRef = useRef(false);
+  const schedulerReadyRef = useRef(false);
   const greetedRef = useRef(false);
   const sendRef = useRef<(raw: string) => void>(() => {});
 
-  const avatarState: AvatarState = avatarPulse
-    ? avatarPulse
+  // Active speech/listening/thinking always win over the transient done/error
+  // pulse — otherwise the "done" flash after a reply hides the speaking state
+  // for the first 2.6s of playback and the mouth never opens.
+  const avatarState: AvatarState = speaking
+    ? "speaking"
     : listening || waiting
       ? "listening"
       : thinking
         ? "thinking"
-        : speaking
-          ? "speaking"
+        : avatarPulse
+          ? avatarPulse
           : "idle";
 
   // Show a brief "done"/"error" face, then clear it so Basanti returns to idle.
@@ -219,10 +249,16 @@ export default function Home() {
     return `r${replyIdRef.current}`;
   }, []);
 
-  // ---- To-dos ----
-  useEffect(() => {
-    setTodos(loadTodos());
-  }, []);
+  // ---- To-dos (read after the main screen paints) ----
+  useEffect(() => afterMainScreen(() => {
+    // Tasks whose time passed while the app was closed become "Missed"
+    // (with a "Run now" button) instead of auto-running on open.
+    const { todos: loaded, changed } = markMissedOnLoad(loadTodos());
+    todosRef.current = loaded;
+    setTodos(loaded);
+    if (changed) saveTodos(loaded);
+    schedulerReadyRef.current = true;
+  }), []);
 
   // ---- Threads ----
   useEffect(() => {
@@ -364,9 +400,7 @@ export default function Home() {
     setWeatherLoading(false);
   }, []);
 
-  useEffect(() => {
-    void loadWeather();
-  }, [loadWeather]);
+  useEffect(() => afterMainScreen(() => void loadWeather()), [loadWeather]);
 
   // ---- Build screen context for the API ----
   const buildContext = useCallback((): ScreenContext => ({
@@ -508,35 +542,73 @@ export default function Home() {
     void q.fetchSentence(msg, rid).then(() => q.finishStream());
   }, []);
 
-  const callTaskApi = useCallback(async (task: Todo): Promise<{ text: string; status: TaskStatus }> => {
-    const res = await fetch("/api/task", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: task.title || task.text,
-        details: task.details || "",
-        context: {
-          datetime: karachiISO(),
-          city: cityRef.current || null,
-          weather,
-          todos: todosRef.current.map((t) => ({
-            title: t.title || t.text, text: t.text, status: t.status,
-            time: t.time ?? null, scheduledAt: t.scheduledAt ?? null,
-          })),
-        },
-      }),
+  // Calls /api/task which performs the task for real (function calling + tools).
+  // Retries on 429 / 503 / network errors with short backoff; throws on failure
+  // so the scheduler marks the task "failed" (Retry in the UI).
+  const callTaskApi = useCallback(async (task: Todo): Promise<TaskApiResult> => {
+    const body = JSON.stringify({
+      title: task.title || task.text,
+      details: task.details || "",
+      context: {
+        datetime: karachiISO(),
+        city: cityRef.current || null,
+        weather,
+        todos: todosRef.current.map((t) => ({
+          id: t.id, text: t.text, title: t.title || t.text, details: t.details || "",
+          done: t.done, status: t.status, time: t.time ?? null,
+          scheduledAt: t.scheduledAt ?? null, result: t.result ?? null,
+          threadId: t.threadId ?? null, startedAt: t.startedAt ?? null,
+        })),
+      },
     });
-    const j = await res.json().catch(() => ({}));
-    if (!res.ok || !j.ok) {
-      return { text: j.error || j.detail || "Task fail ho gaya.", status: "failed" as TaskStatus };
+    const MAX_ATTEMPTS = 3;
+    let lastErr = "سروس سے رابطہ نہ ہو سکا۔";
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      let res: Response | null = null;
+      try {
+        res = await fetch("/api/task", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
+      } catch (e) {
+        lastErr = `نیٹ ورک کا مسئلہ: ${String(e).slice(0, 80)}`;
+        res = null;
+      }
+      if (res) {
+        if (res.ok) {
+          const j = await res.json().catch(() => ({}));
+          if (j && j.ok && typeof j.text === "string") {
+            return {
+              text: j.text,
+              status: j.status === "needs_review" ? "needs_review" : "done",
+              summary: typeof j.summary === "string" ? j.summary : undefined,
+              todos: Array.isArray(j.todos) ? j.todos : undefined,
+              weather: j.weather ?? undefined,
+              city: j.city ?? undefined,
+            };
+          }
+          throw new Error(j?.detail || j?.error || "ٹاسک ناکام رہا۔");
+        }
+        // Retry on 429 (quota) / 503 (overloaded) / other 5xx; bail on 4xx.
+        if (res.status === 429 || res.status === 503 || res.status >= 500) {
+          lastErr = res.status === 429 ? "سروس ابھی مصروف ہے (429)۔" : `سرور مصروف ہے (${res.status})۔`;
+        } else {
+          const j = await res.json().catch(() => ({}));
+          throw new Error(j?.error || j?.detail || `خرابی (${res.status})۔`);
+        }
+      }
+      if (attempt < MAX_ATTEMPTS - 1) {
+        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+      }
     }
-    return { text: j.text, status: j.status as TaskStatus };
+    throw new Error(lastErr);
   }, [weather]);
 
   const schedulerTick = useCallback(async () => {
+    if (!schedulerReadyRef.current) return;
     if (schedulerRunningRef.current) return;
-    const due = overdueTasks(todosRef.current);
-    if (due.length === 0) return;
+    if (overdueTasks(todosRef.current).length === 0) return;
     schedulerRunningRef.current = true;
     try {
       const cb: SchedulerCallbacks = {
@@ -555,13 +627,37 @@ export default function Home() {
           }
           pulseAvatar(status === "failed" ? "error" : "done");
         },
+        onWeather: (w, c) => {
+          cityRef.current = c;
+          setWeather(w);
+          setCity(c);
+          setWeatherLoading(false);
+          setWeatherErr(null);
+          try { localStorage.setItem("basanti:city", c); } catch { /* ignore */ }
+        },
       };
-      // Run the first (oldest) due task. Subsequent ticks pick up the rest.
-      await runScheduledTask(due[0], cb, callTaskApi);
+      // Queue: run due tasks one at a time in due-time order. Tasks that fall
+      // due simultaneously wait for the previous one to finish.
+      for (let guard = 0; guard < 25; guard++) {
+        const due = overdueTasks(todosRef.current);
+        if (due.length === 0) break;
+        await runScheduledTask(due[0], cb, callTaskApi);
+      }
     } finally {
       schedulerRunningRef.current = false;
     }
   }, [commitTodos, speakText, appendThreadMessage, callTaskApi, pulseAvatar]);
+
+  // Reset a failed / missed task to pending and run it immediately (Retry / Run now).
+  const retryTask = useCallback((id: string) => {
+    const next = todosRef.current.map((t) =>
+      t.id === id
+        ? { ...t, status: "pending" as TaskStatus, done: false, result: null, startedAt: null }
+        : t
+    );
+    commitTodos(next);
+    window.setTimeout(() => { void schedulerTick(); }, 60);
+  }, [commitTodos, schedulerTick]);
 
   // Tick every 10s; also run once immediately on unlock to catch overdue tasks.
   useEffect(() => {
@@ -572,11 +668,15 @@ export default function Home() {
     return () => { clearInterval(id); clearTimeout(t); };
   }, [unlocked, schedulerTick]);
 
+  // Auto-scroll the chat to the newest message after each render.
   useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [turns, thinking]);
+    const el = scrollRef.current;
+    if (!el) return;
+    const raf = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [turns, thinking, activeThreadId, chatCollapsed]);
 
   // Single persistent SpeakQueue bound to the <audio> element, plus the
   // one-time Urdu greeting. Both live in one effect so the greeting always
@@ -587,22 +687,59 @@ export default function Home() {
     if (!audioRef.current) return;
     const audio = audioRef.current;
 
-    // Web Audio analyser to drive Basanti's mouth from real playback amplitude.
+    // Web Audio analyser to drive Basanti's mouth from the audio that is
+    // actually playing. The rAF meter runs only while audio plays, and the
+    // amplitude resets to 0 on pause / end / interruption.
     let audioCtx: AudioContext | null = null;
     let srcNode: MediaElementAudioSourceNode | null = null;
     let analyser: AnalyserNode | null = null;
     let rafId = 0;
-    const data = new Uint8Array(64);
-    const tickAmplitude = () => {
-      if (analyser) {
-        analyser.getByteFrequencyData(data);
-        // Average of the low/mid bins where speech energy lives.
-        let sum = 0;
-        for (let i = 2; i < 28; i++) sum += data[i];
-        const avg = sum / 26 / 255;
-        setAmplitude(Math.min(1, avg * 1.6));
+    const data = new Uint8Array(256);
+    const stopMeter = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
       }
+      setAmplitude(0);
+    };
+    // Browsers start AudioContext suspended until a user gesture. If audio is
+    // routed through a suspended context it can stay silent, so resume it on
+    // every gesture and whenever playback starts.
+    const resumeCtx = () => {
+      if (audioCtx && audioCtx.state !== "running") {
+        void audioCtx.resume().catch(() => {});
+      }
+    };
+    const onUserGesture = () => resumeCtx();
+    window.addEventListener("pointerdown", onUserGesture);
+    window.addEventListener("keydown", onUserGesture);
+    window.addEventListener("touchstart", onUserGesture);
+
+    const tickAmplitude = () => {
+      if (!analyser) {
+        rafId = 0;
+        return;
+      }
+      // Close the mouth the moment audio stops, pauses or is interrupted.
+      if (audio.paused || audio.ended) {
+        stopMeter();
+        return;
+      }
+      // Time-domain RMS = actual playback volume (0..1), independent of pitch.
+      analyser.getByteTimeDomainData(data);
+      let sumSq = 0;
+      for (let i = 0; i < data.length; i++) {
+        const v = (data[i] - 128) / 128;
+        sumSq += v * v;
+      }
+      const rms = Math.sqrt(sumSq / data.length);
+      setAmplitude(Math.min(1, rms * 2.8));
       rafId = requestAnimationFrame(tickAmplitude);
+    };
+    const startMeter = () => {
+      if (!rafId && analyser) {
+        rafId = requestAnimationFrame(tickAmplitude);
+      }
     };
     const ensureAnalyser = () => {
       if (analyser || !audio) return;
@@ -614,27 +751,41 @@ export default function Home() {
         audioCtx = new Ctx();
         srcNode = audioCtx.createMediaElementSource(audio);
         analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 128;
+        analyser.fftSize = 256;
         analyser.smoothingTimeConstant = 0.75;
         srcNode.connect(analyser);
         analyser.connect(audioCtx.destination);
         analyserRef.current = analyser;
-        rafId = requestAnimationFrame(tickAmplitude);
+        resumeCtx();
       } catch {
-        // Some browsers block creating a source twice; non-fatal — mouth falls
-        // back to the baseline CSS animation.
+        // Some browsers block creating a source twice; non-fatal — audio still
+        // plays through the <audio> element directly, mouth stays closed.
       }
     };
+    const onAudioStop = () => stopMeter();
+    // The analyser must start on the "playing" event: onPlayStart fires BEFORE
+    // audio.src is set and audio.play() runs, when audio.paused is still true.
+    const onAudioPlaying = () => {
+      resumeCtx();
+      startMeter();
+    };
+    audio.addEventListener("playing", onAudioPlaying);
+    audio.addEventListener("pause", onAudioStop);
+    audio.addEventListener("ended", onAudioStop);
+    audio.addEventListener("emptied", onAudioStop);
+    audio.addEventListener("abort", onAudioStop);
+    audio.addEventListener("error", onAudioStop);
 
     const q = new SpeakQueue(audio, {
       onPlayStart: () => {
         ensureAnalyser();
-        if (audioCtx?.state === "suspended") void audioCtx.resume();
+        resumeCtx();
         setSpeaking(true);
+        startMeter();
       },
       onPlayEnd: () => {
         setSpeaking(false);
-        setAmplitude(0);
+        stopMeter();
       },
       onError: (msg) => {
         setError(msg);
@@ -660,17 +811,41 @@ export default function Home() {
     // Greeting: no hardcoded text — ask the API to greet the user. This keeps
     // every Basanti message (including the greeting) flowing from the model,
     // so wording, tone, and script are always the model's, never hand-written.
+    // Only greet once per browser session (survives refresh, resets on a new
+    // tab/login) so refreshing the page does not re-play the salam.
     if (unlocked && !greetedRef.current) {
       greetedRef.current = true;
-      const h = new Date().getHours();
-      const tod = h < 12 ? "subah" : h < 18 ? "dopehar" : "shaam";
-      // Fire-and-forget; send() handles streaming, TTS, and thread storage.
-      setTimeout(() => sendRef.current(`Assalam o alaikum, ${tod} ki greeting do`), 300);
+      let alreadyGreeted = false;
+      try {
+        alreadyGreeted = sessionStorage.getItem("basanti-greeted") === "1";
+      } catch {
+        /* storage unavailable — treat as not greeted */
+      }
+      if (!alreadyGreeted) {
+        try {
+          sessionStorage.setItem("basanti-greeted", "1");
+        } catch {
+          /* ignore */
+        }
+        const h = new Date().getHours();
+        const tod = h < 12 ? "subah" : h < 18 ? "dopehar" : "shaam";
+        // Fire-and-forget; send() handles streaming, TTS, and thread storage.
+        setTimeout(() => sendRef.current(`Assalam o alaikum, ${tod} ki greeting do`), 300);
+      }
     }
 
     return () => {
       q.destroy();
       cancelAnimationFrame(rafId);
+      window.removeEventListener("pointerdown", onUserGesture);
+      window.removeEventListener("keydown", onUserGesture);
+      window.removeEventListener("touchstart", onUserGesture);
+      audio.removeEventListener("playing", onAudioPlaying);
+      audio.removeEventListener("pause", onAudioStop);
+      audio.removeEventListener("ended", onAudioStop);
+      audio.removeEventListener("emptied", onAudioStop);
+      audio.removeEventListener("abort", onAudioStop);
+      audio.removeEventListener("error", onAudioStop);
       try {
         srcNode?.disconnect();
         analyser?.disconnect();
@@ -1106,13 +1281,62 @@ export default function Home() {
     router.replace("/login");
   }, [router]);
 
+  // Text direction follows the typed script: Urdu/Arabic -> RTL, English -> LTR.
+  const inputDir = /[\u0590-\u08FF]/.test(text) ? "rtl" : "ltr";
+
+  // Chat-history list shown when the right chat panel is collapsed.
+  const renderThreads = (afterPick?: (id: string) => void) => (
+    <div className="flex flex-col gap-1.5">
+      {threads.map((t) => (
+        <div
+          key={t.id}
+          className={`thread-item p-2.5 ${t.id === activeThreadId ? "thread-item--active" : ""}`}
+          onClick={() => { switchThread(t.id); afterPick?.(t.id); }}
+        >
+          {renamingId === t.id ? (
+            <form
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={(e) => { e.preventDefault(); renameThread(t.id, renameVal); }}
+              className="flex gap-1"
+            >
+              <input
+                autoFocus
+                value={renameVal}
+                onChange={(e) => setRenameVal(e.target.value)}
+                className="flex-1 min-w-0 rounded px-2 py-1 bg-black/40 outline-none border border-[var(--neon-cyan)]/50 text-xs"
+              />
+              <button type="submit" className="text-xs text-[var(--neon-cyan)]">✓</button>
+            </form>
+          ) : (
+            <div className="flex items-center justify-between gap-1">
+              <span className="thread-title flex-1 min-w-0 text-sm truncate" dir="auto">{t.title}</span>
+              <div className="flex gap-1 opacity-60 hover:opacity-100">
+                <button
+                  onClick={(e) => { e.stopPropagation(); setRenamingId(t.id); setRenameVal(t.title); }}
+                  className="text-xs px-1" aria-label="Rename"
+                >✎</button>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (window.confirm(`Delete chat "${t.title}"?`)) deleteThread(t.id);
+                  }}
+                  className="text-xs px-1 text-red-400" aria-label="Delete"
+                >✕</button>
+              </div>
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+
   return (
     <main className="app-shell">
       <audio ref={audioRef} preload="auto" />
 
       {/* Top bar */}
       <header className="app-header">
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <span className="login-brand-dot" aria-hidden="true" />
           <span className="text-xl font-bold neon-text">Basanti</span>
           <span className="app-badge">
@@ -1120,21 +1344,42 @@ export default function Home() {
             AI Assistant
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        {/* Weather centered in the header */}
+        <div className="header-weather">
+          <WeatherCard
+            weather={weather}
+            loading={weatherLoading}
+            err={weatherErr}
+            cityInput={cityInput}
+            setCityInput={setCityInput}
+            onCity={(c) => void loadWeather(c)}
+          />
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
           {/* Mobile toggle buttons */}
           <button
             className="mobile-only px-3 py-1.5 rounded-full bg-[var(--neon-purple)]/40 text-xs"
-            onClick={() => { setShowThreads((v) => !v); setShowTodo(false); }}
+            onClick={() => { setShowTodo(true); setShowThreads(false); }}
           >
             ✦ Chats
           </button>
           <button
             className="mobile-only px-3 py-1.5 rounded-full bg-[var(--neon-cyan)]/30 text-xs"
-            onClick={() => { setShowTodo((v) => !v); setShowThreads(false); }}
+            onClick={() => { setShowThreads(true); setShowTodo(false); }}
           >
             ☰ Tasks
           </button>
-          <span className="px-3 py-1 rounded-full bg-[var(--neon-purple)] text-white text-sm">Urdu</span>
+          <span className="header-urdu-pill px-3 py-1 rounded-full bg-[var(--neon-purple)] text-white text-sm">Urdu</span>
+          {/* Temporary face test: cycles blink -> half mouth -> open mouth -> off */}
+          <button
+            onClick={() =>
+              setTestFace((f) => (f === null ? "blink" : f === "blink" ? "half" : f === "half" ? "open" : null))
+            }
+            className="px-3 py-1.5 rounded-full border border-[var(--neon-purple)]/50 text-[var(--neon-purple)] text-xs font-medium hover:bg-[var(--neon-purple)]/15 transition-colors"
+            title="Temporary: test blink / half mouth / open mouth"
+          >
+            Test face{testFace ? `: ${testFace}` : ""}
+          </button>
           <button
             onClick={logout}
             className="px-3 py-1.5 rounded-full border border-[var(--neon-cyan)]/50 text-[var(--neon-cyan)] text-xs font-medium hover:bg-[var(--neon-cyan)]/15 transition-colors"
@@ -1146,98 +1391,30 @@ export default function Home() {
         </div>
       </header>
 
-      <div className="app-grid">
-        {/* ===== LEFT COLUMN: Chat threads + tools ===== */}
-        <aside className={`col-left flex flex-col gap-3 ${showThreads ? "" : "mobile-hidden"}`}>
-          {/* New Chat + thread list */}
-          <div className="glass glass-glow p-3 flex flex-col gap-2 shrink-0">
-            <div className="flex items-center justify-between">
-              <span className="text-xs uppercase tracking-widest text-[var(--neon-cyan)]">Chats</span>
-              <button
-                onClick={createThread}
-                className="px-3 py-1 rounded-full bg-gradient-to-r from-[var(--neon-purple)] to-[var(--neon-blue)] text-white text-xs font-medium"
-              >
-                + New Chat
-              </button>
-            </div>
-            <div className="flex flex-col gap-1.5 max-h-[35vh] overflow-y-auto chat-scroll">
-              {threads.map((t) => (
-                <div
-                  key={t.id}
-                  className={`thread-item p-2.5 ${t.id === activeThreadId ? "thread-item--active" : ""}`}
-                  onClick={() => switchThread(t.id)}
-                >
-                  {renamingId === t.id ? (
-                    <form
-                      onClick={(e) => e.stopPropagation()}
-                      onSubmit={(e) => { e.preventDefault(); renameThread(t.id, renameVal); }}
-                      className="flex gap-1"
-                    >
-                      <input
-                        autoFocus
-                        value={renameVal}
-                        onChange={(e) => setRenameVal(e.target.value)}
-                        className="flex-1 rounded px-2 py-1 bg-black/40 outline-none border border-[var(--neon-cyan)]/50 text-xs"
-                      />
-                      <button type="submit" className="text-xs text-[var(--neon-cyan)]">✓</button>
-                    </form>
-                  ) : (
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="flex-1 text-sm truncate" dir="auto">{t.title}</span>
-                      <div className="flex gap-1 opacity-60 hover:opacity-100">
-                        <button
-                          onClick={(e) => { e.stopPropagation(); setRenamingId(t.id); setRenameVal(t.title); }}
-                          className="text-xs px-1" aria-label="Rename"
-                        >✎</button>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); deleteThread(t.id); }}
-                          className="text-xs px-1 text-red-400" aria-label="Delete"
-                        >✕</button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
+      <div className={`app-grid ${chatCollapsed ? "app-grid--chat-collapsed" : ""}`}>
+        {/* ===== LEFT COLUMN: to-do + tools — one vertical scroll ===== */}
+        <aside className={`col-left flex flex-col gap-3 min-h-0 ${showThreads ? "" : "mobile-hidden"}`}>
+          <TodoCard
+            todos={todos}
+            onAdd={(t) => addTodo(t)}
+            onToggle={toggleTodo}
+            onRemove={removeTodo}
+            onRetry={retryTask}
+            onRunNow={retryTask}
+          />
 
-          {/* AI Tools + Shortcuts */}
-          <div className="glass glass-glow p-3 flex-1 overflow-y-auto chat-scroll">
-            <h3 className="text-xs uppercase tracking-widest text-[var(--neon-cyan)] mb-2">AI Tools</h3>
-            <div className="grid grid-cols-2 gap-2">
-              {AI_TOOLS.map((t) => (
-                <button
-                  key={t.label}
-                  onClick={() => setPendingPrompt(t.prompt)}
-                  className="tool-btn px-2.5 py-2 text-left text-xs flex items-center gap-1.5"
-                >
-                  <span className="text-[var(--neon-purple)]">{t.icon}</span>
-                  {t.label}
-                </button>
-              ))}
-            </div>
-            <h3 className="text-xs uppercase tracking-widest text-[var(--neon-cyan)] mt-3 mb-2">Shortcuts</h3>
-            <div className="flex flex-col gap-1.5">
-              {SHORTCUTS.map((s) => (
-                <button
-                  key={s.label}
-                  onClick={() => setPendingPrompt(s.prompt)}
-                  className="tool-btn px-2.5 py-2 text-left text-xs flex items-center gap-1.5"
-                >
-                  <span>{s.icon}</span>
-                  {s.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          {/* AI Tools + Shortcuts (lazy-loaded side widget) */}
+          <ToolsPanel onPick={setPendingPrompt} />
         </aside>
 
-        {/* ===== CENTER COLUMN: avatar + chat + mic ===== */}
+        {/* ===== CENTER COLUMN: hero Basanti + status / mic / waveform dock ===== */}
         <section className="col-center flex flex-col gap-3 min-h-0">
-          {/* Avatar + status */}
-          <div className="avatar-stage-wrap shrink-0">
+          <div className="avatar-stage-wrap flex-1 min-h-0">
             <TechOverlay className="tech-overlay tech-overlay--avatar tech-overlay--dash" />
-            <BasantiAvatar state={avatarState} size={150} amplitude={amplitude} />
+            <BasantiAvatar state={avatarState} size={260} amplitude={amplitude} priority faceOverride={testFace} />
+          </div>
+
+          <div className="hero-dock glass glass-glow shrink-0">
             <div className={`avatar-status avatar-status--${avatarState}`}>
               {listening
                 ? waiting
@@ -1250,80 +1427,28 @@ export default function Home() {
                     : "Ready"}
             </div>
             {listening && liveTranscript && (
-              <div className="mt-1 max-w-[90%] text-sm text-[var(--neon-purple)] bg-black/30 rounded-xl px-3 py-1.5" dir="auto">
+              <div className="hero-transcript" dir="auto">
                 {liveTranscript}
               </div>
             )}
-          </div>
-
-          {/* Chat — scrolls internally */}
-          <div
-            ref={scrollRef}
-            className="chat-scroll glass p-4 overflow-y-auto flex-1 min-h-0 flex flex-col gap-3"
-          >
-            {turns.length === 0 && !thinking && (
-              <div className="m-auto flex flex-col items-center gap-2 text-center" dir="ltr">
-                <p className="text-xs opacity-45">
-                  Try: "Aaj mosam kaisa hai?" · "kal 6 baje reminder" · "plan my day"
-                </p>
-              </div>
-            )}
-            {turns.map((t, i) => {
-              const { urdu, roman } = t.who === "basanti" ? splitRoman(t.text) : { urdu: t.text, roman: "" };
-              // Display Roman only (Urdu script is kept for TTS, hidden on screen).
-              const display = roman || urdu;
-              return (
-              <div
-                key={i}
-                className={`max-w-[82%] px-4 py-2.5 rounded-2xl text-[15px] leading-relaxed ${
-                  t.who === "you"
-                    ? "self-end bg-[var(--neon-purple)]/25 border border-[var(--neon-purple)]/40 rounded-br-sm"
-                    : "self-start bg-white/5 border border-[var(--neon-cyan)]/25 rounded-bl-sm"
-                }`}
-                dir="ltr"
-              >
-                {display}
-                {t.streaming && <span className="stream-caret inline-block w-1.5 h-4 ml-1 align-middle bg-[var(--neon-cyan)]" />}
-              </div>
-              );
-            })}
-            {thinking && turns.every((t) => !t.streaming) && (
-              <div className="self-start bg-white/5 border border-[var(--neon-cyan)]/25 px-4 py-2.5 rounded-2xl rounded-bl-sm">
-                <span className="inline-flex gap-1">
-                  <Dot /> <Dot /> <Dot />
-                </span>
-              </div>
-            )}
-          </div>
-
-          {error && (
-            <div className="shrink-0 mx-auto max-w-[90%] flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-400/40 text-amber-200 text-xs" role="alert">
-              <span aria-hidden="true">⚠</span>
-              <span className="flex-1">{error}</span>
-              <button onClick={() => setError(null)} className="opacity-60 hover:opacity-100" aria-label="Dismiss">✕</button>
-            </div>
-          )}
-
-          {/* Mic + waveform + input */}
-          <div className="glass glass-glow p-3 flex flex-col items-center gap-3 shrink-0">
-            <div className="flex items-center gap-4 w-full">
+            <div className="hero-dock-controls">
               {/* Mic */}
               <button
                 onClick={listening ? stopListening : startListening}
-                className={`mic-btn shrink-0 w-14 h-14 rounded-full flex items-center justify-center text-xl transition-transform active:scale-95 ${
+                className={`mic-btn shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-lg transition-transform active:scale-95 ${
                   listening ? "mic-btn--live" : ""
                 }`}
                 aria-label={listening ? "Stop" : "Speak"}
               >
                 {listening ? (
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
                 ) : (
-                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3" /><path d="M5 11a7 7 0 0 0 14 0" /><line x1="12" y1="18" x2="12" y2="22" /><line x1="8" y1="22" x2="16" y2="22" /></svg>
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3" /><path d="M5 11a7 7 0 0 0 14 0" /><line x1="12" y1="18" x2="12" y2="22" /><line x1="8" y1="22" x2="16" y2="22" /></svg>
                 )}
               </button>
 
               {/* Waveform */}
-              <div className={`flex items-end gap-1 h-10 ${listening || waiting || speaking ? "wf-active" : ""}`}>
+              <div className={`composer-wave flex items-end gap-1 h-8 ${listening || waiting || speaking ? "wf-active" : ""}`}>
                 {Array.from({ length: 16 }).map((_, i) => (
                   <span
                     key={i}
@@ -1336,64 +1461,142 @@ export default function Home() {
                   />
                 ))}
               </div>
-
-              {/* Input */}
-              <form
-                className="flex-1 flex gap-2"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  // If listening, end the turn manually and send the complete
-                  // spoken transcript (finishListening handles the send).
-                  // Otherwise send whatever is typed in the box.
-                  if (listeningActiveRef.current) {
-                    finishListening("manual");
-                  } else {
-                    void send(text);
-                  }
-                }}
-              >
-                <input
-                  value={text}
-                  onChange={(e) => {
-                    if (speaking) bargeIn();
-                    setText(e.target.value);
-                  }}
-                  onFocus={() => {
-                    if (speaking) bargeIn();
-                  }}
-                  placeholder="Type here..."
-                  dir="rtl"
-                  className="flex-1 rounded-full px-4 py-3 bg-black/30 outline-none border border-[var(--neon-purple)]/30 focus:border-[var(--neon-cyan)]/60 transition-colors text-sm"
-                />
-                <button
-                  type="submit"
-                  disabled={!text.trim()}
-                  className="px-5 py-3 rounded-full bg-gradient-to-r from-[var(--neon-purple)] to-[var(--neon-cyan)] text-white font-semibold text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed enabled:hover:brightness-110 enabled:shadow-[0_0_16px_rgba(124,92,255,0.45)]"
-                >
-                  Send →
-                </button>
-              </form>
             </div>
           </div>
         </section>
 
-        {/* ===== RIGHT COLUMN: clock + weather + to-do ===== */}
-        <aside className={`col-right flex flex-col gap-3 ${showTodo ? "" : "mobile-hidden"}`}>
+        {/* ===== RIGHT COLUMN: clock + chat (messages scroll, input + Send at bottom) ===== */}
+        <aside className={`col-right flex flex-col gap-3 min-h-0 ${chatCollapsed ? "col-right--collapsed" : ""} ${showTodo ? "" : "mobile-hidden"}`}>
+          {chatCollapsed ? (
+            /* Collapsed: show the full past-chat list so old chats stay reachable */
+            <div className="chats-card chats-card--collapsed glass glass-glow flex-1 min-h-0 flex flex-col overflow-hidden">
+              <div className="chat-card-head">
+                <span className="text-xs uppercase tracking-widest text-[var(--neon-cyan)]">Chats</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={() => { createThread(); setChatCollapsed(false); }}
+                    className="px-2.5 py-1 rounded-full bg-gradient-to-r from-[var(--neon-purple)] to-[var(--neon-blue)] text-white text-[11px] font-medium"
+                  >
+                    + New Chat
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-collapse-btn"
+                    onClick={() => setChatCollapsed(false)}
+                    aria-label="Expand chat"
+                    title="Expand chat"
+                  >
+                    <span aria-hidden="true">«</span>
+                  </button>
+                </div>
+              </div>
+              <div className="chat-scroll flex-1 min-h-0 overflow-y-auto p-2.5">
+                {renderThreads(() => setChatCollapsed(false))}
+              </div>
+            </div>
+          ) : (
+            <>
           <ClockCard />
-          <WeatherCard
-            weather={weather}
-            loading={weatherLoading}
-            err={weatherErr}
-            cityInput={cityInput}
-            setCityInput={setCityInput}
-            onCity={(c) => void loadWeather(c)}
-          />
-          <TodoCard
-            todos={todos}
-            onAdd={(t) => addTodo(t)}
-            onToggle={toggleTodo}
-            onRemove={removeTodo}
-          />
+
+          <div className="chat-card glass glass-glow flex-1 min-h-0 flex flex-col">
+            <div className="chat-card-head">
+              <span className="text-xs uppercase tracking-widest text-[var(--neon-cyan)]">Chat</span>
+              <button
+                type="button"
+                className="chat-collapse-btn"
+                onClick={() => setChatCollapsed(true)}
+                aria-label="Collapse chat"
+                title="Collapse chat"
+              >
+                <span aria-hidden="true">»</span>
+              </button>
+            </div>
+            <div
+              ref={scrollRef}
+              className="chat-scroll chat-messages p-3 flex-1 min-h-0 overflow-y-auto flex flex-col gap-2"
+            >
+              {turns.length === 0 && !thinking && (
+                <div className="m-auto flex flex-col items-center gap-2 text-center" dir="ltr">
+                  <p className="text-xs opacity-45">
+                    Try: "Aaj mosam kaisa hai?" · "kal 6 baje reminder" · "plan my day"
+                  </p>
+                </div>
+              )}
+              {turns.map((t, i) => {
+                const { urdu, roman } = t.who === "basanti" ? splitRoman(t.text) : { urdu: t.text, roman: "" };
+                // Display Roman only (Urdu script is kept for TTS, hidden on screen).
+                const display = roman || urdu;
+                return (
+                <div
+                  key={i}
+                  className={`msg-bubble max-w-[85%] px-3 py-2 rounded-xl text-[14px] leading-snug break-words ${
+                    t.who === "you"
+                      ? "self-end bg-[var(--neon-purple)]/25 border border-[var(--neon-purple)]/40 rounded-br-sm"
+                      : "self-start bg-white/5 border border-[var(--neon-cyan)]/25 rounded-bl-sm"
+                  }`}
+                  dir="auto"
+                >
+                  {display}
+                  {t.streaming && <span className="stream-caret inline-block w-1.5 h-3.5 ml-1 align-middle bg-[var(--neon-cyan)]" />}
+                </div>
+                );
+              })}
+              {thinking && turns.every((t) => !t.streaming) && (
+                <div className="msg-bubble self-start bg-white/5 border border-[var(--neon-cyan)]/25 px-3 py-2 rounded-xl rounded-bl-sm">
+                  <span className="inline-flex gap-1">
+                    <Dot /> <Dot /> <Dot />
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {error && (
+              <div className="shrink-0 mx-3 mb-2 flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-400/40 text-amber-200 text-xs" role="alert">
+                <span aria-hidden="true">⚠</span>
+                <span className="flex-1 min-w-0">{error}</span>
+                <button onClick={() => setError(null)} className="opacity-60 hover:opacity-100" aria-label="Dismiss">✕</button>
+              </div>
+            )}
+
+            {/* Input + Send pinned to the bottom of the chat */}
+            <form
+              className="chat-composer shrink-0 flex items-center gap-2 px-2.5 py-2 min-w-0"
+              onSubmit={(e) => {
+                e.preventDefault();
+                // If listening, end the turn manually and send the complete
+                // spoken transcript (finishListening handles the send).
+                // Otherwise send whatever is typed in the box.
+                if (listeningActiveRef.current) {
+                  finishListening("manual");
+                } else {
+                  void send(text);
+                }
+              }}
+            >
+              <input
+                value={text}
+                onChange={(e) => {
+                  if (speaking) bargeIn();
+                  setText(e.target.value);
+                }}
+                onFocus={() => {
+                  if (speaking) bargeIn();
+                }}
+                placeholder="Type here..."
+                dir={inputDir}
+                className="flex-1 min-w-0 rounded-full px-3.5 py-2 bg-black/30 outline-none border border-[var(--neon-purple)]/30 focus:border-[var(--neon-cyan)]/60 transition-colors text-[13px]"
+              />
+              <button
+                type="submit"
+                disabled={!text.trim()}
+                className="composer-send shrink-0 px-4 py-2 rounded-full bg-gradient-to-r from-[var(--neon-purple)] to-[var(--neon-cyan)] text-white font-semibold text-[13px] transition-all disabled:opacity-50 disabled:cursor-not-allowed enabled:hover:brightness-110 enabled:shadow-[0_0_16px_rgba(124,92,255,0.45)]"
+              >
+                Send →
+              </button>
+            </form>
+          </div>
+            </>
+          )}
         </aside>
       </div>
     </main>
@@ -1402,197 +1605,5 @@ export default function Home() {
 
 function Dot() {
   return <span className="w-2 h-2 rounded-full bg-[var(--neon-cyan)] animate-bounce [animation-delay:-0.3s]" />;
-}
-
-function ClockCard() {
-  const [now, setNow] = useState<Date | null>(null);
-  useEffect(() => {
-    setNow(new Date());
-    const t = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(t);
-  }, []);
-  if (!now) return <div className="glass glass-glow p-4 h-20 shrink-0" />;
-  // Asia/Karachi time.
-  const time = now.toLocaleTimeString("en-GB", {
-    timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-  });
-  const date = now.toLocaleDateString("en-GB", {
-    timeZone: "Asia/Karachi", weekday: "long", month: "short", day: "numeric",
-  });
-  return (
-    <div className="glass glass-glow p-3 text-center shrink-0">
-      <div className="text-2xl font-bold neon-text font-mono tabular-nums">{time}</div>
-      <div className="text-xs opacity-70 mt-0.5">{date} · Karachi</div>
-    </div>
-  );
-}
-
-function WeatherCard({
-  weather: w,
-  loading,
-  err,
-  cityInput,
-  setCityInput,
-  onCity,
-}: {
-  weather: Weather | null;
-  loading: boolean;
-  err: string | null;
-  cityInput: string;
-  setCityInput: (v: string) => void;
-  onCity: (c: string) => void;
-}) {
-  const wl = w ? weatherLabel(w.code) : null;
-  return (
-    <div className="glass glass-glow p-3 shrink-0">
-      <div className="text-xs uppercase tracking-widest text-[var(--neon-cyan)] mb-2">Weather</div>
-      {loading ? (
-        <div className="text-sm opacity-60">Loading…</div>
-      ) : err ? (
-        <div className="text-sm text-red-400">{err}</div>
-      ) : w && wl ? (
-        <div className="flex items-center justify-between">
-          <div>
-            <div className="text-2xl font-bold">{w.tempC}°C</div>
-            <div className="text-xs opacity-70" dir="auto">{w.city}</div>
-            <div className="text-[10px] opacity-60">{wl.label} · {w.windKmh} km/h</div>
-          </div>
-          <div className="text-3xl">{wl.icon}</div>
-        </div>
-      ) : null}
-      <form
-        className="flex gap-2 mt-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          onCity(cityInput);
-        }}
-      >
-        <input
-          value={cityInput}
-          onChange={(e) => setCityInput(e.target.value)}
-          placeholder="Change city…"
-          dir="auto"
-          className="flex-1 rounded-full px-3 py-1.5 bg-black/30 outline-none border border-[var(--neon-purple)]/30 text-xs"
-        />
-        <button type="submit" className="px-3 rounded-full bg-[var(--neon-purple)]/40 text-xs">Set</button>
-      </form>
-    </div>
-  );
-}
-
-function statusLabel(status?: string): string | null {
-  switch (status) {
-    case "running": return "running";
-    case "done": return "done";
-    case "failed": return "failed";
-    case "needs_review": return "needs_review";
-    default: return null;
-  }
-}
-
-function formatScheduled(iso?: string | null): string | null {
-  if (!iso) return null;
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return null;
-  return d.toLocaleString("en-GB", {
-    timeZone: "Asia/Karachi", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
-  });
-}
-
-function TodoCard({
-  todos,
-  onAdd,
-  onToggle,
-  onRemove,
-}: {
-  todos: Todo[];
-  onAdd: (text: string) => void;
-  onToggle: (id: string) => void;
-  onRemove: (id: string) => void;
-}) {
-  const [input, setInput] = useState("");
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-
-  const add = (e: React.FormEvent) => {
-    e.preventDefault();
-    const t = input.trim();
-    if (!t) return;
-    onAdd(t);
-    setInput("");
-  };
-
-  const pending = todos.filter((t) => !t.done && t.status !== "done" && t.status !== "failed").length;
-
-  return (
-    <div className="glass glass-glow p-3 flex-1 flex flex-col min-h-0">
-      <div className="flex items-center justify-between mb-2 shrink-0">
-        <span className="text-xs uppercase tracking-widest text-[var(--neon-cyan)]">Task List</span>
-        <span className="text-xs opacity-60">{pending} left</span>
-      </div>
-      <form onSubmit={add} className="flex gap-2 mb-2 shrink-0">
-        <input
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="New task…"
-          dir="auto"
-          className="flex-1 rounded-full px-3 py-1.5 bg-black/30 outline-none border border-[var(--neon-purple)]/30 text-sm"
-        />
-        <button type="submit" className="px-3 rounded-full bg-[var(--neon-purple)]/40 text-sm">+</button>
-      </form>
-      <div className="flex flex-col gap-1.5 overflow-y-auto chat-scroll flex-1 min-h-0">
-        {todos.length === 0 && (
-          <div className="text-xs opacity-55 text-center py-6" dir="ltr">
-            <p>Koi task nahi. Naya task shamil karein.</p>
-          </div>
-        )}
-        {todos.map((t) => {
-          const badge = statusLabel(t.status);
-          const sched = formatScheduled(t.scheduledAt);
-          const expanded = expandedId === t.id;
-          return (
-            <div key={t.id} className="flex flex-col gap-0.5 group">
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => onToggle(t.id)}
-                  className={`w-5 h-5 rounded-md border flex items-center justify-center text-xs shrink-0 ${
-                    t.done || t.status === "done"
-                      ? "bg-[var(--neon-cyan)]/30 border-[var(--neon-cyan)] text-[var(--neon-cyan)]"
-                      : "border-[var(--neon-purple)]/40"
-                  }`}
-                >
-                  {t.done || t.status === "done" ? "✓" : ""}
-                </button>
-                <span
-                  className={`flex-1 text-sm ${t.done || t.status === "done" ? "line-through opacity-40" : ""} ${t.result ? "cursor-pointer" : ""}`}
-                  dir="auto"
-                  onClick={() => t.result ? setExpandedId(expanded ? null : t.id) : undefined}
-                >
-                  {t.title || t.text}
-                  {(sched || t.time) && (
-                    <span className="ml-2 text-[10px] opacity-60">⏰ {sched || t.time}</span>
-                  )}
-                </span>
-                {badge && (
-                  <span className={`task-badge task-badge--${badge}`}>{badge === "needs_review" ? "review" : badge}</span>
-                )}
-                <button
-                  onClick={() => onRemove(t.id)}
-                  className="opacity-0 group-hover:opacity-60 text-xs text-red-400 shrink-0"
-                  aria-label="Delete"
-                >
-                  ✕
-                </button>
-              </div>
-              {expanded && t.result && (
-                <div className="text-[11px] opacity-70 bg-black/20 rounded-md p-2 ml-7 mr-1 whitespace-pre-wrap" dir="auto">
-                  {t.result}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
 }
 

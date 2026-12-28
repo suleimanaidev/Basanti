@@ -1,19 +1,14 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import dynamic from "next/dynamic";
 
-// Lazy-load heavy client components so the landing HTML/CSS paints first;
-// Three.js (HeroBackground) and the canvas avatar load in separate chunks.
-// Each component is itself a "use client" module, so they render on the
-// client even though this page is a Server Component.
-const HeroBackground = dynamic(() => import("../components/HeroBackground"), {
-  loading: () => <div className="landing-hero-bg landing-hero-bg--placeholder" />,
-});
-const BasantiAvatar = dynamic(() => import("../components/BasantiAvatar"), {
-  loading: () => <div className="avatar-skeleton" style={{ width: 300, height: 300 }} />,
-});
-const TiltCard = dynamic(() => import("../components/TiltCard"));
-const TechOverlay = dynamic(() => import("../components/TechOverlay"));
+// Direct imports (NOT next/dynamic): in Next 16 + Turbopack, server components
+// using next/dynamic break prefetch validation with "module factory is not
+// available". These are all "use client" components — Next code-splits and
+// server-renders them automatically without the dynamic wrapper.
+import HeroBackground from "../components/HeroBackground";
+import BasantiAvatar from "../components/BasantiAvatar";
+import TiltCard from "../components/TiltCard";
+import TechOverlay from "../components/TechOverlay";
 
 export const metadata: Metadata = {
   title: "Basanti — Bilingual Voice Assistant (Urdu & English)",
