@@ -36,6 +36,34 @@ export function weatherLabel(code: number) {
   return WMO[code] ?? { label: "—", icon: "○" };
 }
 
+// Weather data is cached for 15 minutes so repeated mounts / city toggles do
+// not hit the public APIs again.
+const WEATHER_CACHE_TTL_MS = 15 * 60 * 1000;
+const WEATHER_CACHE_PREFIX = "basanti:weather:v1:";
+
+function readWeatherCache(key: string): Weather | null {
+  try {
+    const raw = localStorage.getItem(WEATHER_CACHE_PREFIX + key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { at?: number; weather?: Weather };
+    if (!parsed?.at || Date.now() - parsed.at > WEATHER_CACHE_TTL_MS) return null;
+    return parsed.weather ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function writeWeatherCache(key: string, weather: Weather) {
+  try {
+    localStorage.setItem(
+      WEATHER_CACHE_PREFIX + key,
+      JSON.stringify({ at: Date.now(), weather })
+    );
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
 async function geocode(city: string): Promise<{ lat: number; lon: number; name: string } | null> {
   const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=en&format=json`;
   const res = await fetch(url);
@@ -62,6 +90,10 @@ async function reverseGeocode(lat: number, lon: number): Promise<string> {
 }
 
 export async function fetchWeather(city?: string): Promise<Weather | null> {
+  const cacheKey = city && city.trim() ? `city:${city.trim().toLocaleLowerCase()}` : "geo";
+  const cached = readWeatherCache(cacheKey);
+  if (cached) return cached;
+
   let lat: number;
   let lon: number;
   let name: string;
@@ -102,11 +134,13 @@ export async function fetchWeather(city?: string): Promise<Weather | null> {
   const d = await res.json();
   const c = d?.current;
   if (!c) return null;
-  return {
+  const result: Weather = {
     city: name,
     tempC: Math.round(c.temperature_2m),
     windKmh: Math.round(c.wind_speed_10m),
     code: c.weather_code,
     isDay: c.is_day === 1,
   };
+  writeWeatherCache(cacheKey, result);
+  return result;
 }

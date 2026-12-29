@@ -18,6 +18,7 @@ export default function TechOverlay({ className }: { className?: string }) {
       <div className="tech-grid" />
 
       {/* rotating orbital rings */}
+      <div className="tech-orbit-bloom" />
       <div className="tech-orbit tech-orbit--1" />
       <div className="tech-orbit tech-orbit--2" />
       <div className="tech-orbit tech-orbit--3" />

@@ -1,14 +1,17 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
-// Direct imports (NOT next/dynamic): in Next 16 + Turbopack, server components
-// using next/dynamic break prefetch validation with "module factory is not
-// available". These are all "use client" components — Next code-splits and
-// server-renders them automatically without the dynamic wrapper.
-import HeroBackground from "../components/HeroBackground";
+// Lazy-loaded client visuals: the wrappers use next/dynamic inside a Client
+// Component, which keeps Turbopack code-splitting working (dynamic() directly
+// in this Server Component breaks prefetch validation in Next 16).
+import {
+  LazyHeroBackground,
+  LazyEffectsToggle,
+  LazyTiltCard,
+  LazyTechOverlay,
+} from "../components/lazy";
+// Avatar is above the fold and the LCP element — keep it immediate.
 import BasantiAvatar from "../components/BasantiAvatar";
-import TiltCard from "../components/TiltCard";
-import TechOverlay from "../components/TechOverlay";
 
 export const metadata: Metadata = {
   title: "Basanti — Bilingual Voice Assistant (Urdu & English)",
@@ -117,6 +120,7 @@ export default function LandingPage() {
           <a href="#faq">FAQ</a>
         </div>
         <div className="login-nav-actions">
+          <LazyEffectsToggle compact />
           <Link href="/login" className="login-signin-pill">Sign In</Link>
           <Link href="/login" className="landing-btn landing-btn--primary" style={{ padding: "0.55rem 1.1rem", fontSize: "0.9rem" }}>Open Basanti</Link>
         </div>
@@ -125,7 +129,7 @@ export default function LandingPage() {
       {/* ===== Hero ===== */}
       <section className="landing-hero">
         {/* Real 3D animated background (Three.js). CSS gradient fallback behind it. */}
-        <HeroBackground className="landing-hero-bg" />
+        <LazyHeroBackground className="landing-hero-bg" />
 
         <div className="landing-hero-text">
           <span className="landing-eyebrow">◉ Voice assistant · Urdu + English</span>
@@ -144,13 +148,13 @@ export default function LandingPage() {
 
         {/* Right visual: Basanti avatar in glowing ring + glass feature cards below */}
         <div className="landing-hero-visual">
-          <TechOverlay className="tech-overlay tech-overlay--avatar" />
+          <LazyTechOverlay className="tech-overlay tech-overlay--avatar" />
           <BasantiAvatar state="idle" size={300} />
           <div className="landing-hero-cards">
             {FLOAT_CARDS.slice(0, 4).map((c) => (
-              <TiltCard key={c.title} icon={c.icon} title={c.title}>
+              <LazyTiltCard key={c.title} icon={c.icon} title={c.title}>
                 <p>{c.body}</p>
-              </TiltCard>
+              </LazyTiltCard>
             ))}
           </div>
         </div>

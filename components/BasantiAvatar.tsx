@@ -15,7 +15,7 @@
  *    closed / half / open mouth states while speaking.
  */
 
-import Image from "next/image";
+import { preload } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 
@@ -29,13 +29,30 @@ export type AvatarState =
 
 type MouthState = "closed" | "half" | "open";
 
-const VARIANTS = {
-  blink: "/basanti-blink.png",
-  mouthHalf: "/basanti-mouth-half.png",
-  mouthOpen: "/basanti-mouth-open.png",
-} as const;
+// Pre-generated responsive AVIF/WebP variants (public/avatars). Static files
+// avoid on-demand image-optimizer latency and let the browser pick the exact
+// width it needs for the 3:4 portrait frame.
+const PORTRAIT_WIDTHS = [240, 320, 400, 480, 640, 720, 960];
+const FRAME_WIDTHS = [240, 320, 400, 480, 640, 720];
 
-type VariantKey = keyof typeof VARIANTS;
+function srcSet(base: string, widths: number[], ext: "avif" | "webp") {
+  return widths.map((w) => `/avatars/${base}-${w}.${ext} ${w}w`).join(", ");
+}
+
+const PORTRAIT_AVIF = srcSet("basanti", PORTRAIT_WIDTHS, "avif");
+const PORTRAIT_WEBP = srcSet("basanti", PORTRAIT_WIDTHS, "webp");
+const BLINK_AVIF = srcSet("basanti-blink", FRAME_WIDTHS, "avif");
+const BLINK_WEBP = srcSet("basanti-blink", FRAME_WIDTHS, "webp");
+const MOUTH_HALF_AVIF = srcSet("basanti-mouth-half", FRAME_WIDTHS, "avif");
+const MOUTH_HALF_WEBP = srcSet("basanti-mouth-half", FRAME_WIDTHS, "webp");
+const MOUTH_OPEN_AVIF = srcSet("basanti-mouth-open", FRAME_WIDTHS, "avif");
+const MOUTH_OPEN_WEBP = srcSet("basanti-mouth-open", FRAME_WIDTHS, "webp");
+
+const VARIANTS = {
+  blink: "/avatars/basanti-blink-640.webp",
+  mouthHalf: "/avatars/basanti-mouth-half-640.webp",
+  mouthOpen: "/avatars/basanti-mouth-open-640.webp",
+} as const;
 
 export type FaceOverride = "blink" | "half" | "open";
 
@@ -58,25 +75,40 @@ export default function BasantiAvatar({
     ampRef.current = amp;
   }, [amp]);
 
-  // Preload the blink / mouth variant images once. Missing files are ignored
-  // (their overlay simply never appears).
-  const [variants, setVariants] = useState<Partial<Record<VariantKey, boolean>>>({});
-  useEffect(() => {
-    let alive = true;
-    for (const key of Object.keys(VARIANTS) as VariantKey[]) {
-      const img = new window.Image();
-      img.onload = () => {
-        if (alive) setVariants((v) => (v[key] ? v : { ...v, [key]: true }));
-      };
-      img.onerror = () => {
-        /* variant file missing — keep base portrait */
-      };
-      img.src = VARIANTS[key];
+  // The portrait frame is a 3:4 box inside the stage, so its rendered width is
+  // 0.75 × size. Passing the real rendered width lets next/image pick the
+  // smallest AVIF/WebP candidate that still looks sharp on high-DPR screens.
+  const portraitSizes = `${Math.round(size * 0.75)}px`;
+
+  // Preload the main portrait (priority) and the blink / mouth frames so they
+  // are ready before the first blink or lip-sync transition.
+  const preloadKey = `${priority ? "p" : "l"}:${portraitSizes}`;
+  const preloadedRef = useRef("");
+  if (preloadedRef.current !== preloadKey) {
+    preloadedRef.current = preloadKey;
+    if (priority) {
+      preload("/avatars/basanti-400.avif", {
+        as: "image",
+        type: "image/avif",
+        imageSrcSet: PORTRAIT_AVIF,
+        imageSizes: portraitSizes,
+        fetchPriority: "high",
+      });
     }
-    return () => {
-      alive = false;
-    };
-  }, []);
+    for (const [name, imageSrcSet] of [
+      ["basanti-blink", BLINK_AVIF],
+      ["basanti-mouth-half", MOUTH_HALF_AVIF],
+      ["basanti-mouth-open", MOUTH_OPEN_AVIF],
+    ] as const) {
+      preload(`/avatars/${name}-400.avif`, {
+        as: "image",
+        type: "image/avif",
+        imageSrcSet,
+        imageSizes: portraitSizes,
+        fetchPriority: "low",
+      });
+    }
+  }
 
   // Blink: random interval 3–6s, held ~150ms, in every state.
   const [blink, setBlink] = useState(false);
@@ -139,16 +171,18 @@ export default function BasantiAvatar({
   return (
     <div
       className={`basanti-stage basanti-stage--${state}`}
-      style={{ width: size, height: size, ["--amp" as string]: amp }}
+      style={{ width: size, height: size, ["--amp" as string]: state === "speaking" ? amp : 0 }}
       data-state={state}
       data-mouth={effectiveMouth}
       data-blink={blinkOn ? "1" : "0"}
       data-amp={amp.toFixed(2)}
-      data-variants={Object.keys(variants).join(",")}
     >
+      <div className="ba-ring-bloom" aria-hidden="true" />
+      <div className="ba-ring-bloom ba-ring-bloom--2" aria-hidden="true" />
       <div className="basanti-ring" />
       <div className="basanti-ring basanti-ring--2" />
       <div className={`basanti-glow basanti-glow--${state}`} />
+      <div className="basanti-outline-aura" aria-hidden="true" />
       {(state === "listening" || state === "speaking") && (
         <>
           <span className="basanti-ping" aria-hidden="true" />
@@ -163,46 +197,102 @@ export default function BasantiAvatar({
       <div className="basanti-portrait-frame">
         {/* base + overlays share one animated wrapper so they stay aligned */}
         <div className="basanti-face">
-          <Image
-            className="basanti-photo-img"
-            src="/basanti.png"
-            alt={`Basanti — ${state}`}
-            width={1080}
-            height={1440}
-            priority={priority}
-            sizes={`${size}px`}
-            style={photoStyle}
-          />
+          <picture style={{ display: "contents" }}>
+            <source type="image/avif" srcSet={PORTRAIT_AVIF} sizes={portraitSizes} />
+            <img
+              className="basanti-photo-img"
+              src="/avatars/basanti-640.webp"
+              srcSet={PORTRAIT_WEBP}
+              sizes={portraitSizes}
+              alt={`Basanti — ${state}`}
+              width={1080}
+              height={1440}
+              loading={priority ? "eager" : "lazy"}
+              fetchPriority={priority ? "high" : "auto"}
+              decoding="async"
+              style={photoStyle}
+            />
+          </picture>
 
-          {/* feathered eye / mouth overlays cut from the variant frames */}
-          {variants.blink && (
+          {/* feathered eye / mouth overlays cut from the variant frames.
+              All three share the exact same coordinate box as the base
+              portrait and are preloaded so blink / lip-sync never lag. */}
+          <picture style={{ display: "contents" }}>
+            <source type="image/avif" srcSet={BLINK_AVIF} sizes={portraitSizes} />
             <img
               className={`ba-overlay ba-overlay--blink ${blinkOn ? "is-on" : ""}`}
               src={VARIANTS.blink}
+              srcSet={BLINK_WEBP}
+              sizes={portraitSizes}
               alt=""
               aria-hidden="true"
+              width={720}
+              height={960}
+              loading="eager"
+              fetchPriority="low"
+              decoding="async"
               draggable={false}
             />
-          )}
-          {variants.mouthHalf && (
+          </picture>
+          <picture style={{ display: "contents" }}>
+            <source type="image/avif" srcSet={MOUTH_HALF_AVIF} sizes={portraitSizes} />
             <img
               className={`ba-overlay ba-overlay--mouth-half ${effectiveMouth === "half" ? "is-on" : ""}`}
               src={VARIANTS.mouthHalf}
+              srcSet={MOUTH_HALF_WEBP}
+              sizes={portraitSizes}
               alt=""
               aria-hidden="true"
+              width={720}
+              height={960}
+              loading="eager"
+              fetchPriority="low"
+              decoding="async"
               draggable={false}
             />
-          )}
-          {variants.mouthOpen && (
+          </picture>
+          <picture style={{ display: "contents" }}>
+            <source type="image/avif" srcSet={MOUTH_OPEN_AVIF} sizes={portraitSizes} />
             <img
               className={`ba-overlay ba-overlay--mouth-open ${effectiveMouth === "open" ? "is-on" : ""}`}
               src={VARIANTS.mouthOpen}
+              srcSet={MOUTH_OPEN_WEBP}
+              sizes={portraitSizes}
               alt=""
               aria-hidden="true"
+              width={720}
+              height={960}
+              loading="eager"
+              fetchPriority="low"
+              decoding="async"
               draggable={false}
             />
-          )}
+          </picture>
+
+          {/* emissive outline bloom (masked off her face so eyes/skin stay crisp) */}
+          <picture style={{ display: "contents" }}>
+            <source type="image/avif" srcSet={PORTRAIT_AVIF} sizes={portraitSizes} />
+            <img
+              className="ba-outline-bloom"
+              src="/avatars/basanti-640.webp"
+              srcSet={PORTRAIT_WEBP}
+              sizes={portraitSizes}
+              alt=""
+              aria-hidden="true"
+              width={1080}
+              height={1440}
+              loading={priority ? "eager" : "lazy"}
+              fetchPriority="low"
+              decoding="async"
+              draggable={false}
+            />
+          </picture>
+          <span className="ba-outline-rim" aria-hidden="true" />
         </div>
+
+        {/* cinematic blue-teal color grade (feathered off her face) */}
+        <span className="ba-grade-overlay" aria-hidden="true" />
+        <span className="ba-grade-lift" aria-hidden="true" />
 
         <span className="ba-scanlines-overlay" aria-hidden="true" />
         <span className="ba-scanbeam" aria-hidden="true" />

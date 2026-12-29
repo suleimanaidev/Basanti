@@ -1,16 +1,6 @@
 "use client";
 
-/**
- * Ordered audio playback queue for streamed sentences.
- *
- * Design goals:
- * - ONE persistent <audio> element and ONE queue (no overlapping audio).
- * - Every reply gets a unique messageId; duplicate requests with the same ID
- *   are ignored. Identical consecutive sentences are also deduped.
- * - Barge-in: `cancel()` stops audio immediately and clears pending fetches.
- * - `start(messageId)` begins a new turn: cancels any old audio/queue first,
- *   then marks the new turn active. Old turns' late fetches are dropped.
- */
+/** Ordered, interruptible streaming PCM playback for Deepgram Urdu TTS. */
 
 export type SpeakMetrics = {
   ttsMs: number[];
@@ -21,343 +11,386 @@ export type SpeakMetrics = {
 export type SpeakEvents = {
   onPlayStart?: () => void;
   onPlayEnd?: () => void;
-  onMetrics?: (m: SpeakMetrics) => void;
-  onError?: (msg: string) => void;
+  onChunkStart?: (text: string, messageId: string) => void;
+  onChunkProgress?: (text: string, playedMs: number, totalMs: number, messageId: string) => void;
+  onChunkEnd?: (text: string, messageId: string) => void;
+  onTurnFinished?: (messageId: string) => void;
+  onTurnCancelled?: (messageId: string) => void;
+  onFirstTtsChunk?: (msFromStart: number) => void;
+  onFirstAudioPlayed?: (msFromStart: number) => void;
+  onMetrics?: (metrics: SpeakMetrics) => void;
+  onError?: (message: string) => void;
 };
 
 type Queued = {
   seq: number;
+  messageId: string;
+  language: "en-US" | "ur-PK";
   text: string;
-  blob: Blob | null;
-  url: string | null;
-  ttsMs: number;
   fetched: boolean;
-  retries: number;
-  // Set when Gemini TTS failed and we fell back to the browser's built-in
-  // SpeechSynthesis voice for this sentence. Such entries are "spoken" by the
-  // queue's synth fallback instead of via the <audio> element.
-  fallback: boolean;
+  done: boolean;
+  controller: AbortController | null;
+  chunks: Uint8Array[];
+  readIndex: number;
+  waiters: Array<() => void>;
+  sourceEnds: Promise<void>[];
+  carryByte: number | null;
+  error: string | null;
+  ttsMs: number;
+  totalAudioMs: number;
+  playedAudioMs: number;
+  playStartCtxTime: number | null;
+  captionStarted: boolean;
 };
 
-// Fetch the next sentence(s) while the current one plays so playback is
-// gap-free. 2 in flight is enough to overlap fetch latency (~1.5s) with
-// playback (~5s) without triggering Gemini's burst rate-limit.
-const MAX_CONCURRENT = 2;
-
-// How many times we retry Gemini TTS before falling back to the browser voice.
-const GEMINI_MAX_RETRIES = 3;
+const SAMPLE_RATE = 24000;
+// One TTS request in flight at a time: sentences are queued and sent strictly
+// in order, while already-fetched audio keeps playing with no gap.
+const MAX_PREFETCH = 1;
 
 export class SpeakQueue {
-  private audio: HTMLAudioElement;
+  private context: AudioContext;
+  private analyser: AnalyserNode;
   private q: Queued[] = [];
   private seq = 0;
-  private startedAt = 0;
-  private firstAudioAt = 0;
-  private playing = false;
-  private finished = false;
-  private inflight = 0;
-  private ev: SpeakEvents;
-  private collectedTtsMs: number[] = [];
-
-  // Turn identity. A late-arriving fetch from a cancelled/old turn is dropped.
   private turnId = 0;
-  // Sentences already requested this turn — guards against duplicate requests
-  // for the same text (e.g. last sentence fetched twice at stream end).
+  private messageId: string | null = null;
+  private startedAt = 0;
+  private originAt = 0;
+  private firstAudioAt = 0;
+  private finished = false;
+  private draining = false;
+  private activeFetches = 0;
+  private firstTtsReported = false;
+  private firstAudioReported = false;
+  private playedStateReported = false;
+  private nextAudioAt = 0;
+  private progressTimer: ReturnType<typeof setInterval> | null = null;
+  private sources = new Set<AudioBufferSourceNode>();
   private spokenTexts = new Set<string>();
+  private ttsMs: number[] = [];
+  private ev: SpeakEvents;
 
-  constructor(audio: HTMLAudioElement, ev: SpeakEvents = {}) {
-    this.audio = audio;
+  constructor(ev: SpeakEvents = {}) {
+    const Ctx = window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) throw new Error("Web Audio is not supported in this browser.");
+    this.context = new Ctx();
+    this.analyser = this.context.createAnalyser();
+    this.analyser.fftSize = 256;
+    this.analyser.smoothingTimeConstant = 0.75;
+    this.analyser.connect(this.context.destination);
     this.ev = ev;
-    this.audio.addEventListener("ended", this.handleEnded);
-    this.audio.addEventListener("error", this.handleError);
+
+    // Opening these on the first user gesture lets streamed PCM play without
+    // constructing the audio graph during the response turn.
+    const resume = () => void this.resume();
+    window.addEventListener("pointerdown", resume);
+    window.addEventListener("keydown", resume);
+    window.addEventListener("touchstart", resume);
+    this.removeGestureListeners = () => {
+      window.removeEventListener("pointerdown", resume);
+      window.removeEventListener("keydown", resume);
+      window.removeEventListener("touchstart", resume);
+    };
   }
 
-  /**
-   * Begin a new turn. Cancels any in-flight audio/queue from the previous turn.
-   */
-  start(_messageId?: string) {
-    // Stop current playback and drop pending entries.
-    this.audio.pause();
-    try {
-      this.audio.removeAttribute("src");
-      this.audio.load();
-    } catch {
-      /* ignore */
+  private removeGestureListeners: () => void;
+
+  get audioAnalyser(): AnalyserNode {
+    return this.analyser;
+  }
+
+  get isPlaying(): boolean {
+    return this.playedStateReported;
+  }
+
+  async resume() {
+    if (this.context.state !== "running") {
+      await this.context.resume().catch(() => {});
     }
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      /* ignore */
-    }
-    for (const e of this.q) if (e.url) URL.revokeObjectURL(e.url);
-    this.q = [];
-    this.playing = false;
+  }
+
+  start(messageId: string, originAt?: number) {
+    this.cancel();
+    this.messageId = messageId;
     this.startedAt = performance.now();
-    this.firstAudioAt = 0;
+    this.originAt = originAt ?? this.startedAt;
+    this.nextAudioAt = this.context.currentTime + 0.02;
     this.finished = false;
-    this.inflight = 0;
-    this.collectedTtsMs = [];
-    this.turnId++;
-    this.spokenTexts.clear();
+    void this.resume();
   }
 
-  /** Barge-in: stop audio and clear the queue immediately, no metrics. */
-  cancel() {
-    this.audio.pause();
-    try {
-      this.audio.removeAttribute("src");
-      this.audio.load();
-    } catch {
-      /* ignore */
-    }
-    // Stop any browser-voice fallback that's speaking.
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      /* ignore */
-    }
-    for (const e of this.q) if (e.url) URL.revokeObjectURL(e.url);
-    this.q = [];
-    this.playing = false;
-    this.startedAt = 0;
-    this.firstAudioAt = 0;
-    this.finished = false;
-    this.inflight = 0;
-    this.collectedTtsMs = [];
-    this.turnId++; // invalidate any in-flight fetches
-    this.spokenTexts.clear();
-    // If we were speaking, clear the indicator.
-    this.ev.onPlayEnd?.();
-  }
-
-  /**
-   * Request TTS for a sentence. Dedupes by text within the current turn so the
-   * same sentence is never fetched twice (e.g. last sentence at stream end).
-   */
-  async fetchSentence(text: string, _messageId?: string) {
+  async fetchSentence(text: string, messageId: string, language: "en-US" | "ur-PK" = "en-US") {
+    if (messageId !== this.messageId) return;
     const clean = text.trim();
-    if (!clean) return;
-    // Dedupe by text within this turn.
-    if (this.spokenTexts.has(clean)) return;
+    if (!clean || this.spokenTexts.has(clean)) return;
     this.spokenTexts.add(clean);
-
-    const myTurn = this.turnId;
-    const seq = this.seq++;
-    const entry: Queued = { seq, text: clean, blob: null, url: null, ttsMs: 0, fetched: false, retries: 0, fallback: false };
-    this.q.push(entry);
-    this.pumpFetch(myTurn);
-  }
-
-  // Launch as many fetches as concurrency allows, preserving order.
-  private pumpFetch(myTurn: number) {
-    if (this.turnId !== myTurn) return; // stale turn
-    if (this.inflight >= MAX_CONCURRENT) return;
-    const next = this.q.find((e) => !e.fetched);
-    if (!next) return;
-    next.fetched = true;
-    this.inflight++;
-    const t0 = performance.now();
-    fetch("/api/speak", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: next.text }),
-    })
-      .then(async (res) => {
-        // Stale turn — discard result.
-        if (this.turnId !== myTurn) return;
-        if (!res.ok) {
-          const j = await res.json().catch(() => ({}));
-          if (res.status === 429 || res.status === 503) {
-            // Rate-limited — retry with exponential backoff. If we exhaust
-            // retries, fall back to the browser's built-in voice so Basanti
-            // keeps talking instead of going silent ("voice busy" problem).
-            if (next.retries < GEMINI_MAX_RETRIES) {
-              next.retries++;
-              const delay = 600 * next.retries;
-              setTimeout(() => {
-                if (this.turnId !== myTurn) return;
-                next.fetched = false;
-                this.pumpFetch(myTurn);
-              }, delay);
-            } else {
-              console.warn("[speak] Gemini TTS busy — using browser voice fallback");
-              next.fallback = true;
-              this.tryPlay();
-            }
-          } else {
-            // Non-retryable error — fall back to browser voice rather than
-            // leaving the user with no speech.
-            console.warn("[speak] Gemini TTS error — using browser voice fallback");
-            next.fallback = true;
-            this.tryPlay();
-          }
-          return;
-        }
-        const ttsMs = Number(res.headers.get("X-TTS-MS") || Math.round(performance.now() - t0));
-        const blob = await res.blob();
-        if (this.turnId !== myTurn) return; // stale turn
-        next.blob = blob;
-        next.url = URL.createObjectURL(blob);
-        next.ttsMs = ttsMs;
-        this.tryPlay();
-      })
-      .catch(() => {
-        if (this.turnId !== myTurn) return;
-        // Network error — fall back to browser voice so Basanti keeps talking.
-        console.warn("[speak] TTS fetch failed — using browser voice fallback");
-        next.fallback = true;
-        this.tryPlay();
-      })
-      .finally(() => {
-        this.inflight--;
-        if (this.turnId === myTurn) this.pumpFetch(myTurn);
-      });
-  }
-
-  private tryPlay() {
-    if (this.playing) return;
-    this.q.sort((a, b) => a.seq - b.seq);
-    for (let i = 0; i < this.q.length; i++) {
-      const e = this.q[i];
-      // Browser-voice fallback entries are "spoken" via SpeechSynthesis.
-      if (e.fallback) {
-        this.playFallback(e);
-        return;
-      }
-      if (!e.url) break;
-      this.playEntry(e);
-      return;
-    }
-  }
-
-  private playEntry(e: Queued) {
-    this.playing = true;
-    if (!this.firstAudioAt) this.firstAudioAt = performance.now();
-    if (e.ttsMs > 0) this.collectedTtsMs.push(e.ttsMs);
-    this.ev.onPlayStart?.();
-    this.audio.src = e.url!;
-    void this.audio.play().catch((err) => {
-      this.playing = false;
-      const reason = err?.name === "NotAllowedError"
-        ? "Audio blocked — click anywhere on the page first, then try again."
-        : "Couldn't play audio.";
-      this.ev.onError?.(reason);
-      if (this.finished) this.finish();
-      else this.tryPlay();
+    this.q.push({
+      seq: this.seq++,
+      messageId,
+      language,
+      text: clean,
+      fetched: false,
+      done: false,
+      controller: null,
+      chunks: [],
+      readIndex: 0,
+      waiters: [],
+      sourceEnds: [],
+      carryByte: null,
+      error: null,
+      ttsMs: 0,
+      totalAudioMs: 0,
+      playedAudioMs: 0,
+      playStartCtxTime: null,
+      captionStarted: false,
     });
+    this.fillPrefetch(this.turnId);
+    void this.drain(this.turnId);
   }
 
-  /**
-   * Speak a sentence using the browser's built-in SpeechSynthesis API.
-   * Used as a fallback when Gemini TTS is busy (429) or unreachable, so
-   * Basanti never goes silent — she keeps talking with the local voice.
-   */
-  private playFallback(e: Queued) {
-    const synth = typeof window !== "undefined" ? window.speechSynthesis : null;
-    if (!synth) {
-      // No browser TTS either — skip this entry and move on.
-      this.ev.onError?.("Voice is unavailable right now. Text reply is shown below.");
-      this.advanceAfter(e);
-      return;
-    }
-    this.playing = true;
-    if (!this.firstAudioAt) this.firstAudioAt = performance.now();
-    const u = new SpeechSynthesisUtterance(e.text);
-    u.lang = "ur-PK";
-    u.rate = 0.95;
-    // Prefer an Urdu voice if the OS/Chrome ships one.
-    const voices = synth.getVoices();
-    const ur = voices.find((v) => v.lang?.toLowerCase().startsWith("ur"));
-    if (ur) u.voice = ur;
-    u.onend = () => {
-      if (this.turnId !== this.currentTurnFor(e)) return;
-      this.advanceAfter(e);
-    };
-    u.onerror = () => {
-      if (this.turnId !== this.currentTurnFor(e)) return;
-      this.advanceAfter(e);
-    };
-    this.ev.onPlayStart?.();
-    synth.speak(u);
-  }
-
-  private currentTurnFor(_e: Queued): number {
-    return this.turnId;
-  }
-
-  // Remove a played entry and play the next one (audio or fallback).
-  private advanceAfter(e: Queued) {
-    this.playing = false;
-    const idx = this.q.findIndex((x) => x.seq === e.seq);
-    if (idx >= 0) this.q.splice(idx, 1);
-    if (this.q.some((x) => x.url || x.fallback)) {
-      this.tryPlay();
-      return;
-    }
-    if (this.finished && this.inflight === 0) {
-      this.finish();
-    }
-  }
-
-  private handleEnded = () => {
-    this.playing = false;
-    const idx = this.q.findIndex((e) => e.url);
-    if (idx >= 0) {
-      const e = this.q[idx];
-      if (e.url) URL.revokeObjectURL(e.url);
-      this.q.splice(idx, 1);
-    }
-    if (this.q.some((e) => e.url || e.fallback)) {
-      this.tryPlay();
-      return;
-    }
-    if (this.finished && this.inflight === 0) {
-      this.finish();
-    }
-  };
-
-  private handleError = () => {
-    this.playing = false;
-    if (this.finished) this.finish();
-    else this.tryPlay();
-  };
-
-  finishStream() {
+  finishStream(messageId: string) {
+    if (messageId !== this.messageId) return;
     this.finished = true;
-    if (!this.playing && this.q.length === 0) {
-      this.finish();
-    } else if (!this.playing) {
-      this.tryPlay();
+    void this.drain(this.turnId);
+  }
+
+  private fillPrefetch(turn: number) {
+    if (turn !== this.turnId) return;
+    for (const entry of this.q) {
+      if (this.activeFetches >= MAX_PREFETCH) break;
+      if (!entry.fetched) void this.fetchAudio(entry, turn);
     }
+  }
+
+  private async fetchAudio(entry: Queued, turn: number) {
+    entry.fetched = true;
+    entry.controller = new AbortController();
+    this.activeFetches++;
+    const started = performance.now();
+    try {
+      const response = await fetch("/api/speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: entry.text, language: entry.language }),
+        signal: entry.controller.signal,
+      });
+      if (turn !== this.turnId) return;
+      if (!response.ok || !response.body) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data?.error || "Deepgram voice is temporarily unavailable.");
+      }
+      const ttsMs = Number(response.headers.get("X-TTS-MS") || Math.round(performance.now() - started));
+      entry.ttsMs = ttsMs;
+      const reader = response.body.getReader();
+      try {
+        while (turn === this.turnId) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value?.byteLength) continue;
+          if (!this.firstTtsReported) {
+            this.firstTtsReported = true;
+            this.ev.onFirstTtsChunk?.(Math.round(performance.now() - this.originAt));
+          }
+          entry.chunks.push(value);
+          this.wake(entry);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (turn === this.turnId) this.ttsMs.push(ttsMs);
+    } catch (error) {
+      if (turn === this.turnId && !entry.controller?.signal.aborted) {
+        entry.error = error instanceof Error ? error.message : "Deepgram TTS failed.";
+      }
+    } finally {
+      if (turn === this.turnId) {
+        entry.done = true;
+        this.activeFetches = Math.max(0, this.activeFetches - 1);
+        this.wake(entry);
+        this.fillPrefetch(turn);
+        void this.drain(turn);
+      }
+    }
+  }
+
+  private async drain(turn: number) {
+    if (this.draining || turn !== this.turnId) return;
+    this.draining = true;
+    try {
+      while (turn === this.turnId && this.q.length > 0) {
+        const entry = this.q[0];
+        while (turn === this.turnId && (!entry.done || entry.readIndex < entry.chunks.length)) {
+          if (entry.readIndex < entry.chunks.length) {
+            const bytes = entry.chunks[entry.readIndex++];
+            this.schedulePcm(entry, bytes, turn);
+          } else if (!entry.done) {
+            await new Promise<void>((resolve) => entry.waiters.push(resolve));
+          }
+        }
+        if (turn !== this.turnId) return;
+        await Promise.all(entry.sourceEnds);
+        if (turn !== this.turnId) return;
+        if (entry.captionStarted) this.ev.onChunkEnd?.(entry.text, entry.messageId);
+        if (entry.error) this.ev.onError?.(entry.error);
+        this.q.shift();
+        this.fillPrefetch(turn);
+      }
+    } finally {
+      if (turn === this.turnId) {
+        this.draining = false;
+        if (this.finished && this.q.length === 0 && this.activeFetches === 0) this.finish();
+        else if (this.q.length > 0) void this.drain(turn);
+      }
+    }
+  }
+
+  private schedulePcm(entry: Queued, bytes: Uint8Array, turn: number) {
+    let offset = 0;
+    let carry = entry.carryByte;
+    const sampleCount = Math.floor((bytes.byteLength + (carry === null ? 0 : 1)) / 2);
+    if (sampleCount <= 0) {
+      if (bytes.byteLength) entry.carryByte = bytes[0];
+      return;
+    }
+    const samples = new Float32Array(sampleCount);
+    let sampleIndex = 0;
+    if (carry !== null) {
+      samples[sampleIndex++] = ((carry | (bytes[0] << 8)) << 16 >> 16) / 32768;
+      offset = 1;
+      carry = null;
+    }
+    while (offset + 1 < bytes.byteLength) {
+      const raw = bytes[offset] | (bytes[offset + 1] << 8);
+      samples[sampleIndex++] = (raw > 32767 ? raw - 65536 : raw) / 32768;
+      offset += 2;
+    }
+    if (offset < bytes.byteLength) carry = bytes[offset];
+    entry.carryByte = carry;
+    if (!sampleIndex) return;
+
+    const buffer = this.context.createBuffer(1, sampleIndex, SAMPLE_RATE);
+    buffer.copyToChannel(samples.subarray(0, sampleIndex), 0);
+    entry.totalAudioMs += buffer.duration * 1000;
+    const source = this.context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(this.analyser);
+    // Small jitter buffer: let ~60ms of audio queue ahead so a slightly late
+    // network chunk never causes a buzz/click from an underrun gap.
+    const when = Math.max(this.context.currentTime + 0.06, this.nextAudioAt);
+    this.nextAudioAt = when + buffer.duration;
+    if (entry.playStartCtxTime === null) entry.playStartCtxTime = when;
+    const sourceEnded = new Promise<void>((resolve) => {
+      source.onended = () => {
+        this.sources.delete(source);
+        entry.playedAudioMs += buffer.duration * 1000;
+        const totalMs = entry.done && entry.readIndex >= entry.chunks.length ? entry.totalAudioMs : 0;
+        this.ev.onChunkProgress?.(entry.text, entry.playedAudioMs, totalMs, entry.messageId);
+        resolve();
+      };
+    });
+    entry.sourceEnds.push(sourceEnded);
+    this.sources.add(source);
+
+    if (!entry.captionStarted) {
+      entry.captionStarted = true;
+      this.ev.onChunkStart?.(entry.text, entry.messageId);
+    }
+    this.startProgressTimer();
+    if (!this.playedStateReported) {
+      this.playedStateReported = true;
+      this.ev.onPlayStart?.();
+    }
+    if (!this.firstAudioReported) {
+      this.firstAudioReported = true;
+      const outputTime = this.context.getOutputTimestamp?.();
+      const estimatedPresentation =
+        outputTime && typeof outputTime.performanceTime === "number" && typeof outputTime.contextTime === "number"
+          ? outputTime.performanceTime + Math.max(0, when - outputTime.contextTime) * 1000
+          : performance.now() + Math.max(0, when - this.context.currentTime) * 1000;
+      this.firstAudioAt = estimatedPresentation;
+      this.ev.onFirstAudioPlayed?.(Math.round(estimatedPresentation - this.originAt));
+    }
+    if (turn === this.turnId) source.start(when);
+  }
+
+  private startProgressTimer() {
+    if (this.progressTimer !== null) return;
+    // Drive word-by-word captions from the audio clock so text stays in sync
+    // with the voice even when a TTS chunk is large.
+    this.progressTimer = setInterval(() => {
+      const entry = this.q[0];
+      if (!entry || entry.playStartCtxTime === null) return;
+      const elapsed = Math.max(0, (this.context.currentTime - entry.playStartCtxTime) * 1000);
+      const playedMs = Math.min(entry.totalAudioMs || elapsed, elapsed);
+      const totalMs = entry.done && entry.readIndex >= entry.chunks.length ? entry.totalAudioMs : 0;
+      this.ev.onChunkProgress?.(entry.text, playedMs, totalMs, entry.messageId);
+    }, 50);
+  }
+
+  private stopProgressTimer() {
+    if (this.progressTimer !== null) {
+      clearInterval(this.progressTimer);
+      this.progressTimer = null;
+    }
+  }
+
+  private wake(entry: Queued) {
+    for (const resolve of entry.waiters.splice(0)) resolve();
   }
 
   private finish() {
     if (!this.startedAt) return;
+    this.stopProgressTimer();
+    const messageId = this.messageId;
     const totalMs = Math.round(performance.now() - this.startedAt);
-    const firstAudioMs = this.firstAudioAt ? Math.round(this.firstAudioAt - this.startedAt) : 0;
-    this.ev.onMetrics?.({ ttsMs: this.collectedTtsMs, firstAudioMs, totalMs });
-    this.ev.onPlayEnd?.();
+    const firstAudioMs = this.firstAudioAt ? Math.round(this.firstAudioAt - this.originAt) : 0;
+    this.ev.onMetrics?.({ ttsMs: this.ttsMs.slice(), firstAudioMs, totalMs });
     this.startedAt = 0;
-    this.collectedTtsMs = [];
+    this.playedStateReported = false;
+    if (messageId) this.ev.onTurnFinished?.(messageId);
+    this.messageId = null;
+    this.ev.onPlayEnd?.();
   }
 
-  /** Whether audio is currently playing (for barge-in checks). */
-  get isPlaying() {
-    return this.playing;
+  cancel() {
+    this.stopProgressTimer();
+    const cancelledMessageId = this.messageId;
+    this.turnId++;
+    for (const entry of this.q) {
+      entry.controller?.abort();
+      this.wake(entry);
+    }
+    this.q = [];
+    for (const source of this.sources) {
+      try { source.stop(); } catch { /* already stopped */ }
+      try { source.disconnect(); } catch { /* ignore */ }
+    }
+    this.sources.clear();
+    this.activeFetches = 0;
+    this.draining = false;
+    this.finished = false;
+    this.startedAt = 0;
+    this.originAt = 0;
+    this.firstAudioAt = 0;
+    this.firstTtsReported = false;
+    this.firstAudioReported = false;
+    this.playedStateReported = false;
+    this.nextAudioAt = this.context.currentTime + 0.02;
+    this.ttsMs = [];
+    this.spokenTexts.clear();
+    this.messageId = null;
+    if (cancelledMessageId) this.ev.onTurnCancelled?.(cancelledMessageId);
+    this.ev.onPlayEnd?.();
   }
 
   destroy() {
-    this.audio.pause();
-    this.audio.removeEventListener("ended", this.handleEnded);
-    this.audio.removeEventListener("error", this.handleError);
+    this.cancel();
+    this.removeGestureListeners();
     try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      /* ignore */
-    }
-    for (const e of this.q) if (e.url) URL.revokeObjectURL(e.url);
-    this.q = [];
-    this.startedAt = 0;
-    this.finished = false;
+      this.analyser.disconnect();
+      void this.context.close();
+    } catch { /* ignore */ }
   }
 }

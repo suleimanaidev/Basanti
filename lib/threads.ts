@@ -1,6 +1,6 @@
 "use client";
 
-export type Msg = { who: "you" | "basanti"; text: string; at?: number };
+export type Msg = { who: "you" | "basanti"; text: string; at?: number; provider?: string; model?: string };
 
 export type Thread = {
   id: string;

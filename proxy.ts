@@ -6,7 +6,7 @@ import { createHmac, timingSafeEqual } from "crypto";
  * Protects the app and its API routes behind a valid session cookie.
  *
  * - /app (and anything under it) requires a session; otherwise redirect to /login.
- * - /api/chat, /api/speak, /api/task require a session; otherwise 401.
+ * - /api/chat, /api/listen, /api/speak, /api/task require a session; otherwise 401.
  * - /api/auth is always public (login/logout/status).
  * - / (landing) is public; /login redirects already-authed users to /app.
  *
@@ -42,7 +42,13 @@ export function proxy(request: NextRequest) {
   const isProtectedApi =
     pathname.startsWith("/api/chat") ||
     pathname.startsWith("/api/speak") ||
-    pathname.startsWith("/api/task");
+    pathname.startsWith("/api/listen") ||
+    pathname.startsWith("/api/warm") ||
+    pathname.startsWith("/api/task") ||
+    pathname.startsWith("/api/tools") ||
+    pathname.startsWith("/api/youtube") ||
+    pathname.startsWith("/api/google") ||
+    pathname.startsWith("/api/deepgram");
 
   if (!authed) {
     if (isProtectedApi) {

@@ -1,13 +1,10 @@
 # Basanti — Bilingual Voice Assistant
 
-Basanti is a dark-navy neon-glass voice assistant web app. She speaks **Urdu**
-(Aoede voice via Google Gemini TTS), listens via the browser mic, answers through
-a streaming Gemini chat model, and can **schedule tasks** that she runs herself
-at the requested time.
+Basanti records voice and transcribes it with Deepgram Nova-3 (STT), streams Gemini chat with Groq as a fallback, and speaks with Deepgram Flux Urdu TTS. Scheduled tasks run while the dashboard is open.
 
 ## Features
 
-- **Urdu-only voice** — Gemini TTS (Aoede voice), no ElevenLabs.
+- **Streaming Urdu voice** — Deepgram Nova-3 transcribes recorded Urdu/English speech (`/api/listen`); Deepgram Flux (`flux-ambreen-ur`) streams raw PCM chunks to the browser's Web Audio player. The first sentence/10-word phrase is synthesized while the rest of the LLM response is still streaming.
 - **Full-screen dashboard** — 3-column layout that fills the browser with no
   page-level scroll. Each column scrolls internally. Mobile collapses to a single
   column with toggle buttons.
@@ -31,25 +28,18 @@ at the requested time.
 npm install
 ```
 
-### 2. Create `.env.local`
+### 2. Create `.env`
 
-Copy `.env.example` to `.env.local` and fill in two values:
-
-```bash
-cp .env.example .env.local
-```
+Create `.env` in the project root and set these server-side values. Do not commit the file or prefix keys with `NEXT_PUBLIC_`.
 
 ```env
-# Password users must enter before using Basanti.
 APP_PASSWORD=your-password
-
-# Gemini API key (free tier is enough) -> https://aistudio.google.com/apikey
-# Used for chat, scheduled tasks, and TTS voice. Server-side only.
-GEMINI_API_KEY=your-gemini-api-key-here
+GEMINI_API_KEY=your-gemini-key
+GROQ_API_KEY=your-groq-key
+DEEPGRAM_API_KEY=your-deepgram-key
 ```
 
-That's it — **no other keys are needed**. Weather uses the free Open-Meteo API
-(no key). No ElevenLabs key is used.
+Gemini Flash-Lite is tried first for text replies and Groq is the fallback. Deepgram Flux `flux-ambreen-ur` generates spoken Urdu through the server-only `DEEPGRAM_API_KEY`; it takes Roman Urdu text, so Urdu-mode chat replies and task summaries are written in Roman Urdu. Gemini and Groq API keys stay server-side for text. Speech recognition uses Deepgram Nova-3 (`ur`/`en`) through `/api/listen` — no browser or Google speech service is used.
 
 ### 3. Run the dev server
 
@@ -57,14 +47,7 @@ That's it — **no other keys are needed**. Weather uses the free Open-Meteo API
 npm run dev
 ```
 
-Open [http://localhost:12000](http://localhost:12000) (or the port shown).
-Enter your `APP_PASSWORD` to unlock.
-
-### Free-tier limits
-
-- **TTS models**: ~10 requests/day per model on the free tier. Basanti tries 4
-  TTS models in order and stops on the first 429. Voice resets ~24h.
-- **Chat / task models** have separate quotas and are usually sufficient.
+Open [http://localhost:3000](http://localhost:3000) (or the port shown). Enter your `APP_PASSWORD`, click the mic, and allow access. Basanti sends the recording after a pause or when you click the mic again. For a deployed app, use HTTPS so the browser can access the microphone.
 
 ## How scheduled tasks work
 
@@ -88,14 +71,16 @@ app/
   layout.tsx          Root layout (full-height, no overflow)
   globals.css         Tailwind v4 + glass/neon styles + full-screen layout
   api/
-    chat/route.ts     Streaming chat (Gemini, function calling, tools)
-    speak/route.ts    TTS (Gemini, Aoede, 4-model fallback)
+    chat/route.ts     Streaming chat and function calls (Gemini → Groq)
+    listen/route.ts   Deepgram Nova-3 batch transcription (Urdu/English)
+    speak/route.ts    Deepgram Flux Urdu TTS → streamed PCM
     task/route.ts     Scheduled task execution (non-streaming, real result)
     auth/route.ts     Password check
 components/
   BasantiAvatar.tsx   Animated SVG avatar
 lib/
-  speak-queue.ts      TTS queue, barge-in, dedup, 429 backoff
+  speak-queue.ts      Streamed PCM playback, ordered queue, barge-in + dedup
+  speech-chunks.ts    Early sentence/word chunking for TTS
   threads.ts          Chat threads (localStorage CRUD)
   todos.ts            Tasks (enhanced: status/result/scheduledAt + migration)
   scheduler.ts        Karachi time, due/overdue checks, runScheduledTask

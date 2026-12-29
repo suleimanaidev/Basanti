@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import BasantiAvatar from "../../components/BasantiAvatar";
-import TechOverlay from "../../components/TechOverlay";
+import { LazyEffectsToggle, LazyTechOverlay } from "../../components/lazy";
 
 /**
  * Basanti sign-in page.
@@ -87,6 +87,7 @@ export default function LoginClient() {
         </div>
 
         <div className="login-nav-actions">
+          <LazyEffectsToggle compact />
           <a href="/app" className="login-signin-pill">Sign In</a>
         </div>
 
@@ -116,7 +117,7 @@ export default function LoginClient() {
         {/* Left: Basanti visual */}
         <section className="login-visual" aria-hidden="true">
           <div className="login-visual-glow" />
-          <TechOverlay className="tech-overlay tech-overlay--avatar" />
+          <LazyTechOverlay className="tech-overlay tech-overlay--avatar" />
           <BasantiAvatar state="idle" size={420} />
           <div className="login-visual-tagline">
             <span className="login-visual-wave" aria-hidden="true">〜</span>

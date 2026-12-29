@@ -1,10 +1,24 @@
 import { NextResponse } from "next/server";
+import { getGeminiApiKey, getGroqApiKey } from "@/lib/env";
+import {
+  GROQ_MODELS,
+  generateGroqOnce,
+  toOpenAITools,
+  type GroqMessage,
+} from "@/lib/groq";
+import {
+  geminiCooldownRemainingMs,
+  isGeminiCoolingDown,
+  isGeminiQuotaStatus,
+  isGeminiTransientStatus,
+  markGeminiQuotaCooldown,
+  simulatedGeminiStatus,
+} from "@/lib/llm-router";
 
-// Non-streaming Gemini call that actually PERFORMS a scheduled task and
-// returns the full result. The model can call tools (to-do, weather, YouTube)
-// in a server-side function-calling loop; Google Search grounding is used for
-// current information when the model/plan supports it, otherwise the model is
-// told to say it cannot check.
+// Non-streaming LLM call that actually PERFORMS a scheduled task and returns
+// the full result. Tries Gemini primary models first, then falls back to Groq.
+// Both providers run the exact same server-side function-calling loop (to-do,
+// weather, YouTube).
 
 const GEMINI_MODELS = [
   "gemini-flash-lite-latest",
@@ -38,6 +52,7 @@ export type TaskRequest = {
   title: string;
   details?: string;
   context?: {
+    lang?: "ur-PK" | "en-US";
     datetime: string; // ISO Asia/Karachi
     city: string | null;
     weather: TaskWeather | null;
@@ -127,9 +142,16 @@ type ToolState = {
   cityChanged: boolean;
 };
 
+// Server-side weather cache (15 minutes per city) shared by task tool calls.
+const WEATHER_CACHE_TTL_MS = 15 * 60 * 1000;
+const weatherServerCache = new Map<string, { at: number; value: TaskWeather }>();
+
 async function fetchWeatherServer(city?: string | null): Promise<TaskWeather | null> {
+  const c = (city || "").trim() || "Lahore";
+  const key = c.toLocaleLowerCase();
+  const cached = weatherServerCache.get(key);
+  if (cached && Date.now() - cached.at < WEATHER_CACHE_TTL_MS) return cached.value;
   try {
-    const c = (city || "").trim() || "Lahore";
     const gRes = await fetch(
       `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(c)}&count=1&language=en&format=json`,
       { signal: AbortSignal.timeout(12000) }
@@ -146,91 +168,17 @@ async function fetchWeatherServer(city?: string | null): Promise<TaskWeather | n
     const d = await wRes.json();
     const cur = d?.current;
     if (!cur) return null;
-    return {
+    const value: TaskWeather = {
       city: g.name,
       tempC: Math.round(cur.temperature_2m),
       windKmh: Math.round(cur.wind_speed_10m),
       code: cur.weather_code,
       isDay: cur.is_day === 1,
     };
+    weatherServerCache.set(key, { at: Date.now(), value });
+    return value;
   } catch {
     return null;
-  }
-}
-
-function extractBalancedJson(html: string, marker: string): unknown | null {
-  const idx = html.indexOf(marker);
-  if (idx < 0) return null;
-  const start = html.indexOf("{", idx + marker.length);
-  if (start < 0) return null;
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  for (let i = start; i < html.length; i++) {
-    const ch = html[i];
-    if (inStr) {
-      if (esc) esc = false;
-      else if (ch === "\\") esc = true;
-      else if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') inStr = true;
-    else if (ch === "{") depth++;
-    else if (ch === "}") {
-      depth--;
-      if (depth === 0) {
-        try {
-          return JSON.parse(html.slice(start, i + 1));
-        } catch {
-          return null;
-        }
-      }
-    }
-  }
-  return null;
-}
-
-async function searchYouTube(query: string): Promise<Record<string, unknown>> {
-  try {
-    const res = await fetch(
-      `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=en`,
-      {
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-          "Accept-Language": "en-US,en;q=0.9",
-        },
-        signal: AbortSignal.timeout(12000),
-      }
-    );
-    if (!res.ok) return { ok: false, error: `YouTube returned ${res.status}.` };
-    const html = await res.text();
-    const data = extractBalancedJson(html, "ytInitialData");
-    if (!data) return { ok: false, error: "Could not read YouTube results." };
-    const results: { title: string; url: string; channel?: string; duration?: string }[] = [];
-    const walk = (node: any) => {
-      if (!node || typeof node !== "object" || results.length >= 5) return;
-      if (node.videoRenderer) {
-        const v = node.videoRenderer;
-        const title =
-          v.title?.runs?.map((r: any) => r.text).join("") || v.title?.simpleText || "";
-        if (v.videoId && title) {
-          results.push({
-            title,
-            url: `https://www.youtube.com/watch?v=${v.videoId}`,
-            channel: v.ownerText?.runs?.[0]?.text,
-            duration: v.lengthText?.simpleText,
-          });
-        }
-        return;
-      }
-      for (const k of Object.keys(node)) walk(node[k]);
-    };
-    walk(data);
-    if (!results.length) return { ok: false, error: "No YouTube results found." };
-    return { ok: true, results };
-  } catch (e) {
-    return { ok: false, error: `YouTube search failed: ${String(e).slice(0, 100)}` };
   }
 }
 
@@ -331,6 +279,8 @@ async function executeServerTool(
     case "search_youtube": {
       const q = String(a.query ?? "").trim();
       if (!q) return { ok: false, error: "No search query." };
+      // Load the YouTube search helper (and its cache) only when needed.
+      const { searchYouTube } = await import("@/lib/youtube");
       return await searchYouTube(q);
     }
     default:
@@ -348,6 +298,13 @@ function buildSystemPrompt(req: TaskRequest, state: ToolState, webSearch: boolea
         .map((t, i) => `${i + 1}. ${t.title || t.text}${t.status ? ` [${t.status}]` : ""}${t.scheduledAt ? ` (${t.scheduledAt})` : ""}`)
         .join("\n")
     : "(کوئی ٹاسک نہیں)";
+  const english = req.context?.lang !== "ur-PK";
+  const languageRule = english
+    ? "- Write all user-facing results and the spoken summary in natural English, even if the user spoke Urdu or Roman Urdu. Keep the tone warm, concise, and feminine."
+    : "- جواب خالص اردو رسم الخط میں ہو (عربی/نستعلیق رسم الخط)۔ کبھی رومن اردو یا دیوناگری استعمال نہ کریں۔ صرف کوڈ اصل زبان میں رہے۔";
+  const summaryRule = english
+    ? "SUMMARY: one short English sentence (18 words maximum) that will be spoken."
+    : "SUMMARY: ایک مختصر رومن اردو جملہ (زیادہ سے زیادہ 18 الفاظ) جو بول کر سنایا جائے گا اور نتیجے کا خلاصہ بتائے گا۔ SUMMARY لائن میں اردو رسم الخط استعمال نہ کریں۔";
   const webRule = webSearch
     ? "- تازہ/موجودہ معلومات (خبریں، آج کا حال، حالیہ واقعات، قیمتیں، نتائج وغیرہ) کے لیے Google Search استعمال کریں اور جو واقعی ملا وہی بتائیں۔"
     : "- اس وقت انٹرنیٹ سرچ دستیاب نہیں ہے۔ اگر ٹاسک کے لیے تازہ/موجودہ معلومات ضروری ہوں تو صاف لکھیں کہ آپ ابھی انٹرنیٹ سے چیک نہیں کر سکتیں؛ اندازہ یا من گھڑت معلومات ہرگز نہ دیں۔";
@@ -365,7 +322,7 @@ ${webRule}
 
 سخت اصول:
 - اصل اور مکمل نتیجہ تیار کریں: تحریر/مضمون/کیپشن مکمل لکھیں؛ خلاصہ اور ترجمہ پورا کریں؛ منصوبہ مکمل بنائیں؛ کوڈ/اسکرپٹ مکمل اور چلنے کے قابل لکھیں (کوڈ اصل پروگرامنگ زبان میں ہو)؛ سوالات کا مکمل جواب دیں۔
-- جواب خالص اردو رسم الخط میں ہو (عربی/نستعلیق رسم الخط)۔ کبھی رومن اردو یا دیوناگری استعمال نہ کریں۔ صرف کوڈ اصل زبان میں رہے۔
+${languageRule}
 - ہرگز جھوٹ یا دکھاوا نہ کریں۔ آپ فون کال نہیں کر سکتیں، ای میل/SMS/واٹس ایپ نہیں بھیج سکتیں، آن لائن ادائیگی/ٹرانسفر نہیں کر سکتیں، کسی سائٹ پر پوسٹ یا لاگ اِن نہیں کر سکتیں۔
 - اگر ٹاسک کے لیے ایسا کوئی غیر منسلک کام درکار ہو تو: مکمل ڈرافٹ/تیار پیغام/ہدایات تیار کریں، صاف بتائیں کہ یہ آپ خود نہیں کر سکتیں اور صارف کو کیا آخری قدم کرنا ہوگا، اور STATUS: NEEDS_YOUR_ACTION لکھیں۔
 - کسی چیز کو حذف کرنے یا بھیجنے سے پہلے صارف سے پوچھیں: delete_task ٹول استعمال نہ کریں؛ بجائے اس کے بتائیں کہ کیا حذف ہوگا اور اجازت مانگیں (STATUS: NEEDS_YOUR_ACTION)۔
@@ -374,7 +331,7 @@ ${webRule}
 
 جواب کے بالکل آخر میں یہ دو لائنیں لازمی لکھیں (ان کے علاوہ کچھ نہیں):
 STATUS: DONE یا STATUS: NEEDS_YOUR_ACTION
-SUMMARY: ایک مختصر اردو جملہ (زیادہ سے زیادہ 18 الفاظ) جو بول کر سنایا جائے گا اور نتیجے کا خلاصہ بتائے۔`;
+${summaryRule}`;
 }
 
 function buildUserText(req: TaskRequest): string {
@@ -409,8 +366,14 @@ function parseResult(raw: string, title: string): { text: string; status: "done"
     const sentence = firstLine.split(/(?<=[۔.!?؟])\s/)[0] || firstLine;
     summary = sentence.slice(0, 140).trim();
   }
-  if (status === "needs_review" && summary && !/آپ|ضرورت|قدم|اجازت|تصدیق|منتظر/.test(summary)) {
-    summary = `${summary} — اس کے لیے آپ کو آخری قدم کرنا ہوگا۔`.slice(0, 180);
+  // Deepgram's Urdu TTS speaks Roman Urdu, not Urdu script.
+  if (/[\u0600-\u06FF]/.test(summary)) {
+    summary = status === "needs_review"
+      ? "Task tayyar hai — aap ko aakhri qadam karna hoga."
+      : "Task mukammal ho gaya.";
+  }
+  if (status === "needs_review" && summary && !/aap|qadam|zaroorat|ijazat|tasdeeq|muntazir/i.test(summary)) {
+    summary = `${summary} — aap ko aakhri qadam karna hoga.`.slice(0, 180);
   }
   return { text, status, summary };
 }
@@ -419,6 +382,10 @@ function parseResult(raw: string, title: string): { text: string; status: "done"
 type GenResult = { ok: true; data: any } | { ok: false; status: number; detail: string };
 
 async function generateOnce(model: string, key: string, payload: unknown): Promise<GenResult> {
+  const simulated = simulatedGeminiStatus();
+  if (simulated) {
+    return { ok: false, status: simulated, detail: "Simulated Gemini failure (LLM_SIMULATE_GEMINI_STATUS)." };
+  }
   try {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
@@ -435,21 +402,23 @@ async function generateOnce(model: string, key: string, payload: unknown): Promi
     const data = await res.json();
     return { ok: true, data };
   } catch (e) {
+    // Network error / timeout -> transient (retry once, then Groq).
     return { ok: false, status: 0, detail: String(e) };
   }
 }
 
-// Retry 429 (rate/quota) and 503 (overloaded) with short backoff.
+// Quota/429 switches to Groq immediately (no retry). 503/timeout is retried
+// exactly once, then the caller falls back to Groq.
 async function generateWithRetry(model: string, key: string, payload: unknown): Promise<GenResult> {
-  const MAX_ATTEMPTS = 3;
-  let last: GenResult = { ok: false, status: 0, detail: "" };
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+  let last = await generateOnce(model, key, payload);
+  if (last.ok) return last;
+  if (isGeminiQuotaStatus(last.status)) {
+    markGeminiQuotaCooldown();
+    return last;
+  }
+  if (isGeminiTransientStatus(last.status)) {
     last = await generateOnce(model, key, payload);
-    if (last.ok) return last;
-    if (last.status !== 429 && last.status !== 503) return last;
-    if (attempt < MAX_ATTEMPTS - 1) {
-      await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
-    }
+    if (!last.ok && isGeminiQuotaStatus(last.status)) markGeminiQuotaCooldown();
   }
   return last;
 }
@@ -477,7 +446,7 @@ async function runModel(
   req: TaskRequest,
   initialState: ToolState
 ): Promise<ModelRun> {
-  const state = initialState;
+  const state = { ...initialState };
   const contents: { role: string; parts: unknown[] }[] = [
     { role: "user", parts: [{ text: buildUserText(req) }] },
   ];
@@ -568,21 +537,99 @@ async function runModel(
   return { ok: false, status: 0, detail: "Too many tool steps.", state };
 }
 
+async function runGroqModel(
+  model: string,
+  apiKey: string,
+  req: TaskRequest,
+  initialState: ToolState
+): Promise<ModelRun> {
+  const state = { ...initialState };
+  const openaiTools = toOpenAITools(FUNCTION_DECLARATIONS);
+  const messages: GroqMessage[] = [
+    { role: "system", content: buildSystemPrompt(req, state, false) },
+    { role: "user", content: buildUserText(req) },
+  ];
+  const toolCalls: string[] = [];
+  const MAX_STEPS = 8;
+
+  for (let step = 0; step < MAX_STEPS; step++) {
+    // Keep system prompt refreshed with latest tool state (todos/weather).
+    messages[0] = { role: "system", content: buildSystemPrompt(req, state, false) };
+    const r = await generateGroqOnce(model, apiKey, messages, openaiTools);
+    if (!r.ok) {
+      return { ok: false, status: r.status, detail: r.detail, state };
+    }
+    const msg = r.data?.choices?.[0]?.message;
+    const tcs: any[] = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+
+    if (tcs.length > 0) {
+      messages.push({
+        role: "assistant",
+        content: typeof msg?.content === "string" ? msg.content : null,
+        tool_calls: tcs,
+      });
+      for (const tc of tcs) {
+        const fnName = tc?.function?.name;
+        if (!fnName) continue;
+        let args: Record<string, any> = {};
+        if (typeof tc.function?.arguments === "string" && tc.function.arguments.trim()) {
+          try {
+            args = JSON.parse(tc.function.arguments);
+          } catch {
+            args = {};
+          }
+        }
+        let result: Record<string, unknown>;
+        try {
+          result = await executeServerTool(fnName, args, state);
+        } catch (e) {
+          result = { ok: false, error: String(e).slice(0, 120) };
+        }
+        toolCalls.push(fnName);
+        messages.push({
+          role: "tool",
+          tool_call_id: tc.id || `call_${step}_${fnName}`,
+          content: JSON.stringify(result),
+        });
+      }
+      continue;
+    }
+
+    const text = typeof msg?.content === "string" ? msg.content.trim() : "";
+    if (!text) {
+      return { ok: false, status: 0, detail: "Empty response from Groq.", state };
+    }
+    return { ok: true, text, groundingUsed: false, toolCalls, webSearch: false, state };
+  }
+
+  return { ok: false, status: 0, detail: "Too many tool steps.", state };
+}
+
 export async function POST(request: Request) {
-  const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-  if (!GEMINI_API_KEY) {
-    return NextResponse.json({ error: "GEMINI_API_KEY is not set on the server." }, { status: 500 });
+  const GEMINI_API_KEY = getGeminiApiKey();
+  const GROQ_API_KEY = getGroqApiKey();
+  if (!GEMINI_API_KEY && !GROQ_API_KEY) {
+    return NextResponse.json(
+      { error: "Neither GEMINI_API_KEY nor GROQ_API_KEY is set on the server." },
+      { status: 500, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
   let body: TaskRequest;
   try {
     body = await request.json();
   } catch {
-    return NextResponse.json({ error: "Invalid request." }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid request." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
   if (!body.title || !body.title.trim()) {
-    return NextResponse.json({ error: "No task title." }, { status: 400 });
+    return NextResponse.json(
+      { error: "No task title." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
   const initialState: ToolState = {
@@ -598,36 +645,81 @@ export async function POST(request: Request) {
   let lastStatus = 0;
   let lastDetail = "";
 
-  for (const model of GEMINI_MODELS) {
-    const run = await runModel(model, GEMINI_API_KEY, body, initialState);
-    if (run.ok) {
-      const parsed = parseResult(run.text, body.title);
-      const ms = Math.round(performance.now() - t0);
-      console.log(
-        `[task] ${model} status=${parsed.status} ms=${ms} len=${parsed.text.length} tools=${run.toolCalls.join(",") || "-"} grounding=${run.groundingUsed}`
-      );
-      return NextResponse.json({
-        ok: true,
-        text: parsed.text,
-        status: parsed.status,
-        summary: parsed.summary,
-        ms,
-        tools: run.toolCalls,
-        grounding: run.groundingUsed,
-        ...(run.state.todosChanged ? { todos: run.state.todos } : {}),
-        ...(run.state.weatherChanged ? { weather: run.state.weather, city: run.state.city } : {}),
-      });
+  // 1. Primary LLM: Gemini (skipped while cooling down after a quota/429)
+  if (GEMINI_API_KEY && isGeminiCoolingDown()) {
+    console.log(
+      `[task] Gemini cooling down (${Math.ceil(geminiCooldownRemainingMs() / 1000)}s left) — using Groq`
+    );
+  } else if (GEMINI_API_KEY) {
+    for (const model of GEMINI_MODELS) {
+      const run = await runModel(model, GEMINI_API_KEY, body, initialState);
+      if (run.ok) {
+        const parsed = parseResult(run.text, body.title);
+        const ms = Math.round(performance.now() - t0);
+        console.log(
+          `[task] gemini ${model} status=${parsed.status} ms=${ms} len=${parsed.text.length} tools=${run.toolCalls.join(",") || "-"} grounding=${run.groundingUsed}`
+        );
+        return NextResponse.json({
+          ok: true,
+          provider: "gemini",
+          model,
+          text: parsed.text,
+          status: parsed.status,
+          summary: parsed.summary,
+          ms,
+          tools: run.toolCalls,
+          grounding: run.groundingUsed,
+          ...(run.state.todosChanged ? { todos: run.state.todos } : {}),
+          ...(run.state.weatherChanged ? { weather: run.state.weather, city: run.state.city } : {}),
+        }, { headers: { "Cache-Control": "no-store" } });
+      }
+      lastStatus = run.status;
+      lastDetail = run.detail;
+      console.log(`[task] gemini ${model} failed (${run.status}) ${String(run.detail).slice(0, 120)}`);
+      if (isGeminiQuotaStatus(run.status)) {
+        markGeminiQuotaCooldown();
+        break;
+      }
+      if (run.status === 401 || run.status === 403) break;
+      if (isGeminiTransientStatus(run.status)) break; // retried once already -> Groq
     }
-    lastStatus = run.status;
-    lastDetail = run.detail;
-    console.log(`[task] ${model} failed (${run.status}) ${String(run.detail).slice(0, 120)}`);
-    if (run.status === 401 || run.status === 403) break;
-    // 429/503 are account/model-wide; try the next model.
+  }
+
+  // 2. Fallback LLM: Groq (after Gemini)
+  if (GROQ_API_KEY) {
+    console.log(`[task] falling back to Groq LLM (after Gemini status=${lastStatus})`);
+    for (const model of GROQ_MODELS) {
+      const run = await runGroqModel(model, GROQ_API_KEY, body, initialState);
+      if (run.ok) {
+        const parsed = parseResult(run.text, body.title);
+        const ms = Math.round(performance.now() - t0);
+        console.log(
+          `[task] groq ${model} status=${parsed.status} ms=${ms} len=${parsed.text.length} tools=${run.toolCalls.join(",") || "-"}`
+        );
+        return NextResponse.json({
+          ok: true,
+          provider: "groq",
+          model,
+          text: parsed.text,
+          status: parsed.status,
+          summary: parsed.summary,
+          ms,
+          tools: run.toolCalls,
+          grounding: false,
+          ...(run.state.todosChanged ? { todos: run.state.todos } : {}),
+          ...(run.state.weatherChanged ? { weather: run.state.weather, city: run.state.city } : {}),
+        }, { headers: { "Cache-Control": "no-store" } });
+      }
+      lastStatus = run.status;
+      lastDetail = run.detail;
+      console.log(`[task] groq ${model} failed (${run.status}) ${String(run.detail).slice(0, 120)}`);
+      if (run.status === 401 || run.status === 403) break;
+    }
   }
 
   console.log(`[task] all models failed. last=${lastStatus}`);
   return NextResponse.json(
     { error: "Task execution failed.", detail: `(${lastStatus}) ${String(lastDetail).slice(0, 300)}` },
-    { status: lastStatus === 429 || lastStatus === 503 ? 429 : 502 }
+    { status: lastStatus === 429 || lastStatus === 503 ? 429 : 502, headers: { "Cache-Control": "no-store" } }
   );
 }

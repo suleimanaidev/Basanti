@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#070a1a" />
+    <title>Basanti — You're offline</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        display: grid;
+        place-items: center;
+        padding: 24px;
+        background:
+          radial-gradient(1100px 700px at 12% -8%, rgba(124, 92, 255, 0.2), transparent 60%),
+          radial-gradient(900px 600px at 100% 0%, rgba(34, 211, 238, 0.14), transparent 55%),
+          #070a1a;
+        color: #e8ecff;
+        font-family: Arial, Helvetica, sans-serif;
+        text-align: center;
+      }
+      .card {
+        max-width: 420px;
+        padding: 32px 28px;
+        border-radius: 20px;
+        background: rgba(20, 26, 56, 0.55);
+        border: 1px solid rgba(124, 92, 255, 0.32);
+        box-shadow: 0 8px 40px rgba(0, 0, 0, 0.45);
+        backdrop-filter: blur(14px);
+      }
+      .dot {
+        width: 56px;
+        height: 56px;
+        margin: 0 auto 18px;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #7c5cff, #22d3ee);
+        box-shadow: 0 0 28px rgba(124, 92, 255, 0.55);
+      }
+      h1 {
+        margin: 0 0 10px;
+        font-size: 1.5rem;
+        background: linear-gradient(90deg, #7c5cff, #22d3ee);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+      }
+      p { margin: 0 0 10px; line-height: 1.55; opacity: 0.85; font-size: 0.95rem; }
+      .urdu { direction: rtl; font-size: 1.05rem; margin-bottom: 20px; }
+      button {
+        padding: 11px 22px;
+        border: 0;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #7c5cff, #22d3ee);
+        color: #fff;
+        font-size: 0.95rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:active { transform: scale(0.97); }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <div class="dot" aria-hidden="true"></div>
+      <h1>Basanti is offline</h1>
+      <p>You're not connected to the internet. Reconnect and try again — your chats and tasks are saved on this device.</p>
+      <p class="urdu" lang="ur" dir="rtl">آپ آف لائن ہیں۔ انٹرنیٹ سے جڑیں اور دوبارہ کوشش کریں۔</p>
+      <button type="button" onclick="location.reload()">Try again</button>
+    </main>
+  </body>
+</html>

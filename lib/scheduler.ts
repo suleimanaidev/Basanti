@@ -123,12 +123,18 @@ export function markMissedOnLoad(todos: Todo[], now = Date.now()): { todos: Todo
 }
 
 function fallbackSummary(text: string, status: "done" | "needs_review"): string {
+  // Deepgram's Urdu TTS speaks Roman Urdu, so never fall back to Urdu script.
   const firstLine = text.split(/\n+/).map((l) => l.replace(/[#*_`>-]/g, "").trim()).find(Boolean) || "";
   const sentence = (firstLine.split(/(?<=[۔.!?؟])\s/)[0] || firstLine).slice(0, 140).trim();
-  if (status === "needs_review") {
-    return `${sentence || "ٹاسک تیار ہے"} — اس کے لیے آپ کو آخری قدم کرنا ہوگا۔`.slice(0, 180);
+  if (/[\u0600-\u06FF]/.test(sentence)) {
+    return status === "needs_review"
+      ? "Task tayyar hai — is ke liye aap ko aakhri qadam karna hoga."
+      : "Task mukammal ho gaya.";
   }
-  return sentence || "ٹاسک مکمل ہو گیا۔";
+  if (status === "needs_review") {
+    return `${sentence || "Task tayyar hai"} — is ke liye aap ko aakhri qadam karna hoga.`.slice(0, 180);
+  }
+  return sentence || "Task mukammal ho gaya.";
 }
 
 // Run a single scheduled task: claim it (once), call the API (which does the
@@ -197,7 +203,7 @@ export async function runScheduledTask(
     const detail = e instanceof Error ? e.message : String(e);
     const errMsg = `ٹاسک مکمل نہیں ہو سکا: ${detail.slice(0, 160)}`;
     cb.appendMessage("basanti", errMsg);
-    cb.speak("معاف کیجیے، شیڈول ٹاسک مکمل نہیں ہو سکا۔ آپ دوبارہ کوشش کر سکتے ہیں۔");
+    cb.speak("Maaf kijiye, scheduled task mukammal nahi ho saka. Aap dobara koshish kar sakte hain.");
     const fresh = cb.getTodos();
     const j = fresh.findIndex((t) => t.id === claimed.id);
     if (j >= 0) {

@@ -1,12 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
-import type { AvatarState, FaceOverride } from "@/components/BasantiAvatar";
-import BasantiAvatar from "@/components/BasantiAvatar";
-import TechOverlay from "@/components/TechOverlay";
+import BasantiAvatar, { type AvatarState } from "@/components/BasantiAvatar";
+import { LazyEffectsToggle, LazyTechOverlay } from "@/components/lazy";
 import { SpeakQueue } from "@/lib/speak-queue";
+import { takeSpeechChunk } from "@/lib/speech-chunks";
+import { DeepgramStreamSession } from "@/lib/deepgram-stream";
+
+import type { Lang } from "@/lib/lang";
 import { fetchWeather, type Weather } from "@/lib/weather";
 import { loadTodos, saveTodos, newTodo, newScheduledTodo, type Todo, type TaskStatus } from "@/lib/todos";
 // Side widgets are code-split and loaded after the main screen paints.
@@ -25,6 +28,16 @@ const WeatherCard = dynamic(() => import("@/components/widgets/WeatherCard"), {
 const TodoCard = dynamic(() => import("@/components/widgets/TodoCard"), {
   ssr: false,
   loading: () => <div className="skeleton flex-1 min-h-[180px]" aria-hidden="true" />,
+});
+const ChatHistory = dynamic(() => import("@/components/widgets/ChatHistory"), {
+  ssr: false,
+  loading: () => (
+    <div className="flex flex-col gap-1.5" aria-hidden="true">
+      {Array.from({ length: 4 }).map((_, i) => (
+        <div key={i} className="skeleton h-9 rounded-lg" />
+      ))}
+    </div>
+  ),
 });
 
 // Run non-critical work after the main screen has painted (idle or fallback).
@@ -61,9 +74,27 @@ import {
   type SchedulerCallbacks, type TaskApiResult,
 } from "@/lib/scheduler";
 
-type Lang = "ur-PK" | "en-US";
+type SendOpts = { source?: "voice" | "text" | "greeting" };
 
-type Turn = { who: "you" | "basanti"; text: string; streaming?: boolean };
+type Turn = {
+  who: "you" | "basanti";
+  text: string;
+  streaming?: boolean;
+  replyId?: string;
+  interrupted?: boolean;
+  provider?: string;
+  model?: string;
+  fallback?: boolean;
+  confirm?: ConfirmInfo;
+};
+
+// A write-action waiting for the user's Approve/Cancel (Google send/edit/delete).
+type ConfirmInfo = {
+  actionId: string;
+  op: string;
+  title: string;
+  detail: string;
+};
 
 type TimingLog = {
   sttMs?: number;
@@ -74,7 +105,7 @@ type TimingLog = {
   speakTotalMs?: number;
 };
 
-type ToolCall = { name: string; args: Record<string, unknown>; id?: string; thoughtSignature?: string };
+type ToolCall = { name: string; args: Record<string, unknown>; id?: string; thoughtSignature?: string; provider?: "groq" };
 
 type ScreenContext = {
   lang: Lang;
@@ -88,28 +119,6 @@ type ScreenContext = {
   }[];
 };
 
-const SENTENCE_SPLIT = /([^.!?؟۔。\n]+[.!?؟۔。\n]+)\s*/g;
-
-// How long (ms) Basanti waits in complete silence after your last word before
-// she treats your turn as finished and sends the message to Gemini. A breath
-// or a thinking pause shorter than this will NOT end your turn. If you start
-// speaking again during this window the countdown is cancelled immediately.
-const END_OF_SPEECH_SILENCE_MS = 3000;
-
-function splitSentences(text: string): string[] {
-  const raw: string[] = [];
-  SENTENCE_SPLIT.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = SENTENCE_SPLIT.exec(text)) !== null) {
-    const s = m[1].trim();
-    if (s) raw.push(s);
-  }
-  const matched = raw.join(" ");
-  const leftover = text.replace(matched, "").trim();
-  if (leftover && leftover.length > 2) raw.push(leftover);
-  return raw.filter((s) => s.length > 1);
-}
-
 // Split a reply into its Urdu (spoken) part and Roman Urdu (display) part.
 // The model emits "[roman] ..." on a separate line after the Urdu line.
 function splitRoman(text: string): { urdu: string; roman: string } {
@@ -120,20 +129,13 @@ function splitRoman(text: string): { urdu: string; roman: string } {
   return { urdu, roman };
 }
 
-// Text that should be SPOKEN by TTS — Urdu only, Roman line stripped out.
-function speakableText(text: string): string {
-  return splitRoman(text).urdu;
-}
-
-// Chrome Web Speech API does not support "ur-PK"; "ur-IN" works.
-function micLang(lang: Lang): string {
-  return lang === "ur-PK" ? "ur-IN" : "en-US";
-}
-
-// Detect whether text contains Devanagari (Hindi) characters — used only for a
-// client-side guard log; the server prompt enforces Urdu script.
-function hasDevanagari(s: string): boolean {
-  return /[\u0900-\u097F]/.test(s);
+// Join two transcript fragments without doubling or dropping spaces.
+function joinTranscript(a: string, b: string): string {
+  const left = a.trim();
+  const right = b.trim();
+  if (!left) return right;
+  if (!right) return left;
+  return `${left} ${right}`;
 }
 
 export default function Home() {
@@ -141,26 +143,32 @@ export default function Home() {
   // authenticated. unlocked stays true so existing effects that gate on it
   // continue to fire.
   const [unlocked] = useState(true);
-  const [lang] = useState<Lang>("ur-PK");
+  // Basanti speaks English only.
+  const lang: Lang = "en-US";
   const [listening, setListening] = useState(false);
-  const [waiting, setWaiting] = useState(false);
-  const [liveTranscript, setLiveTranscript] = useState("");
   const [thinking, setThinking] = useState(false);
   const [speaking, setSpeaking] = useState(false);
+  // Live streaming transcript of the user's current speech.
+  const [liveTranscript, setLiveTranscript] = useState("");
   // Transient avatar highlight: "done" after a task completes, "error" on failure.
   // Falls back to idle/speaking automatically after a short timeout.
   const [avatarPulse, setAvatarPulse] = useState<"done" | "error" | null>(null);
   // Live audio amplitude (0..1) driving Basanti's mouth while speaking.
   const [amplitude, setAmplitude] = useState(0);
-  // Temporary "Test face" override (cycles blink -> half -> open -> off).
-  const [testFace, setTestFace] = useState<FaceOverride | null>(null);
-  const analyserRef = useRef<AnalyserNode | null>(null);
   const rafAmplitudeRef = useRef<number>(0);
+  // Throttle amplitude state updates so lip-sync does not re-render the whole
+  // dashboard on every animation frame while audio is playing.
+  const lastAmpRef = useRef(0);
+  const lastAmpAtRef = useRef(0);
   const [text, setText] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [lastTiming, setLastTiming] = useState<TimingLog | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
+  // Google connection state for the sidebar widget + tool gating.
+  const [googleStatus, setGoogleStatus] = useState<{ connected: boolean; email: string | null } | null>(null);
+  // Pending write-action confirmation (Approve/Cancel card in the chat).
+  const [confirmCards, setConfirmCards] = useState<ConfirmInfo[]>([]);
 
   // Lifted screen state (shared with /api/chat context + tool execution).
   const [todos, setTodos] = useState<Todo[]>([]);
@@ -173,34 +181,34 @@ export default function Home() {
   // Chat threads.
   const [threads, setThreads] = useState<Thread[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
-  const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameVal, setRenameVal] = useState("");
   // Mobile panel toggles.
   const [showThreads, setShowThreads] = useState(false);
   const [showTodo, setShowTodo] = useState(true);
   // Collapse the right chat panel into a slim rail (desktop).
   const [chatCollapsed, setChatCollapsed] = useState(false);
 
-  const recognitionRef = useRef<any>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const streamRef = useRef<DeepgramStreamSession | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const speakQueueRef = useRef<SpeakQueue | null>(null);
   const sttStartRef = useRef<number>(0);
+  const speakingRef = useRef(false);
+  const thinkingRef = useRef(false);
 
-  // ---- Continuous speech recognition refs ----
-  // The final transcript accumulated so far (committed by the browser as
-  // final results). Interim (not-yet-final) text is kept separate so we can
-  // show it live without duplicating it into the committed buffer.
-  const finalTranscriptRef = useRef<string>("");
-  const interimTranscriptRef = useRef<string>("");
-  // True while we are intentionally listening to a user turn. Guards against
-  // onend auto-restart firing after an explicit stop.
+  // Pending confirmation resolvers, keyed by actionId.
+  const confirmResolversRef = useRef<Map<string, (approved: boolean) => void>>(new Map());
+
+  // ---- Streaming voice input refs ----
+  // True while continuous listening mode is on (stays on across turns).
   const listeningActiveRef = useRef<boolean>(false);
-  // Silence countdown handle. Started when speech stops; cleared if speech
-  // resumes. When it fires, the accumulated transcript is sent as one message.
-  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Transcript accumulators: finalized segments + current interim segment.
+  const committedRef = useRef<string>("");
+  const interimRef = useRef<string>("");
+  // Ignore late Deepgram finals after a turn ended until new speech starts.
+  const awaitingSpeechRef = useRef<boolean>(true);
+  const silenceStartAtRef = useRef<number>(0);
+  const restartTimerRef = useRef<number | null>(null);
+  const tokenRef = useRef<{ token: string; expiresAt: number } | null>(null);
   const turnStartRef = useRef<number>(0);
-  const pendingSentencesRef = useRef<string[]>([]);
   const inflightTimingRef = useRef<{ sttMs?: number; geminiTtftMs?: number; geminiTotalMs?: number }>({});
   const announcedTimesRef = useRef<Set<string>>(new Set());
   // Unique ID per reply turn, so duplicate fetchSentence calls are ignored.
@@ -213,17 +221,24 @@ export default function Home() {
   const schedulerRunningRef = useRef(false);
   const schedulerReadyRef = useRef(false);
   const greetedRef = useRef(false);
-  const sendRef = useRef<(raw: string) => void>(() => {});
+  const sendRef = useRef<(raw: string, opts?: SendOpts) => void>(() => {});
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const greetingTimeoutRef = useRef<number | null>(null);
+  const pendingSpeechEndRef = useRef(0);
+  const turnTimingRef = useRef({ speechEndAt: 0, llmLogged: false, ttsLogged: false, audioLogged: false });
+  const assistantReplyRef = useRef<{ id: string; threadId: string | null; text: string; provider?: string; model?: string } | null>(null);
+  const captionTextRef = useRef("");
+  const captionChunkRef = useRef<{ id: string; text: string; base: string; visibleWords: number } | null>(null);
 
   // Active speech/listening/thinking always win over the transient done/error
   // pulse — otherwise the "done" flash after a reply hides the speaking state
   // for the first 2.6s of playback and the mouth never opens.
   const avatarState: AvatarState = speaking
     ? "speaking"
-    : listening || waiting
-      ? "listening"
-      : thinking
-        ? "thinking"
+    : thinking
+      ? "thinking"
+      : listening
+        ? "listening"
         : avatarPulse
           ? avatarPulse
           : "idle";
@@ -236,11 +251,18 @@ export default function Home() {
   }, []);
 
   // Barge-in: stop Basanti's audio immediately and clear the voice queue.
-  // Called when the user clicks the mic or starts typing while she's speaking.
+  // Called when the user starts speaking, clicks the mic, or types while she speaks.
   const bargeIn = useCallback(() => {
     const q = speakQueueRef.current;
-    if (q) q.cancel();
+    q?.cancel();
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    if (greetingTimeoutRef.current !== null) {
+      window.clearTimeout(greetingTimeoutRef.current);
+      greetingTimeoutRef.current = null;
+    }
     setSpeaking(false);
+    setThinking(false);
   }, []);
 
   // Next unique reply ID (used to dedupe fetchSentence calls within one reply).
@@ -282,13 +304,15 @@ export default function Home() {
   useEffect(() => { cityRef.current = city; }, [city]);
   useEffect(() => { threadsRef.current = threads; }, [threads]);
   useEffect(() => { activeThreadIdRef.current = activeThreadId; }, [activeThreadId]);
+  useEffect(() => { speakingRef.current = speaking; }, [speaking]);
+  useEffect(() => { thinkingRef.current = thinking; }, [thinking]);
 
   // Sync turns with the active thread's messages.
   useEffect(() => {
     if (!activeThreadId) return;
     const t = threadsRef.current.find((x) => x.id === activeThreadId);
     if (!t) return;
-    setTurns(t.messages.map((m) => ({ who: m.who, text: m.text })));
+    setTurns(t.messages.map((m) => ({ who: m.who, text: m.text, provider: m.provider, model: m.model })));
   }, [activeThreadId]);
 
   const commitTodos = useCallback((next: Todo[]) => {
@@ -333,7 +357,6 @@ export default function Home() {
   const renameThread = useCallback((id: string, title: string) => {
     const next = threadsRef.current.map((t) => (t.id === id ? { ...t, title: title.trim() || t.title, updatedAt: Date.now() } : t));
     commitThreads(next);
-    setRenamingId(null);
   }, [commitThreads]);
 
   const deleteThread = useCallback((id: string) => {
@@ -367,6 +390,33 @@ export default function Home() {
     // Mirror into the live turns view if this is the active thread.
     setTurns((cur) => [...cur, { who, text }]);
   }, [commitThreads]);
+
+  const finalizeAssistantReply = useCallback((replyId: string, interrupted: boolean) => {
+    const pending = assistantReplyRef.current;
+    if (!pending || pending.id !== replyId) return;
+    const spoken = captionTextRef.current.trim();
+    const finalText = spoken || (!interrupted ? pending.text.trim() : "");
+    if (finalText && pending.threadId) {
+      const now = Date.now();
+      commitThreads(threadsRef.current.map((thread) =>
+        thread.id === pending.threadId
+          ? { ...thread, messages: [...thread.messages, { who: "basanti" as const, text: finalText, at: now, provider: pending.provider, model: pending.model }], updatedAt: now }
+          : thread
+      ));
+    }
+    setTurns((current) => {
+      const index = current.findIndex((turn) => turn.streaming && turn.replyId === replyId);
+      if (index < 0) return current;
+      if (!finalText) return current.filter((turn) => turn.replyId !== replyId);
+      const next = current.slice();
+      next[index] = { who: "basanti", text: finalText, replyId, interrupted };
+      return next;
+    });
+    assistantReplyRef.current = null;
+    captionTextRef.current = "";
+    captionChunkRef.current = null;
+    if (!interrupted && finalText) pulseAvatar("done");
+  }, [commitThreads, pulseAvatar]);
 
   // ---- Weather ----
   const CITY_KEY = "basanti:city";
@@ -414,6 +464,62 @@ export default function Home() {
       scheduledAt: t.scheduledAt ?? null, result: t.result ?? null,
     })),
   }), [lang, city, weather, todos]);
+
+  // Ask the user to approve a prepared write action before it runs.
+  const askConfirm = useCallback((info: ConfirmInfo): Promise<boolean> => {
+    setConfirmCards((cards) => [...cards, info]);
+    return new Promise<boolean>((resolve) => {
+      confirmResolversRef.current.set(info.actionId, (approved) => {
+        confirmResolversRef.current.delete(info.actionId);
+        setConfirmCards((cards) => cards.filter((c) => c.actionId !== info.actionId));
+        resolve(approved);
+      });
+    });
+  }, []);
+
+  const resolveConfirm = useCallback((actionId: string, approved: boolean) => {
+    confirmResolversRef.current.get(actionId)?.(approved);
+  }, []);
+
+  // Executes a Google tool call; write ops pass through the Approve/Cancel
+  // gate and only hit the server for real after the user approves.
+  const runGoogleTool = useCallback(async (op: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const prepare = await fetch("/api/google/tools", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op, args }),
+    });
+    const prepared = await prepare.json().catch(() => ({ error: "Google request failed." }));
+    if (prepared.needsConfirmation && prepared.actionId) {
+      const approved = await askConfirm({
+        actionId: prepared.actionId,
+        op,
+        title: prepared.summary || op,
+        detail:
+          op === "send_email"
+            ? "This email will be sent from your Gmail account."
+            : op === "delete_event"
+              ? "This calendar event will be deleted."
+              : "This will change your Google Calendar.",
+      });
+      if (!approved) {
+        await fetch("/api/google/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ actionId: prepared.actionId, cancel: true }),
+        }).catch(() => {});
+        return { ok: false, cancelled: true, message: "The user cancelled this action." };
+      }
+      const done = await fetch("/api/google/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actionId: prepared.actionId }),
+      });
+      const result = await done.json().catch(() => ({ ok: false, error: "Confirmation request failed." }));
+      return result;
+    }
+    return prepared;
+  }, [askConfirm]);
 
   // ---- Tool execution (client-side; todos/weather live here) ----
   const executeTool = useCallback(async (call: ToolCall): Promise<Record<string, unknown>> => {
@@ -524,10 +630,62 @@ export default function Home() {
           isDay: w.isDay,
         };
       }
+      case "google_list_events":
+        return runGoogleTool("list_events", a);
+      case "google_create_event":
+        return runGoogleTool("create_event", a);
+      case "google_edit_event":
+        return runGoogleTool("edit_event", a);
+      case "google_delete_event":
+        return runGoogleTool("delete_event", a);
+      case "google_list_emails":
+        return runGoogleTool("list_emails", a);
+      case "google_read_email":
+        return runGoogleTool("read_email", a);
+      case "google_send_email":
+        return runGoogleTool("send_email", a);
+      case "google_list_files":
+        return runGoogleTool("list_files", a);
+      case "google_drive_folder":
+        return runGoogleTool("drive_folder", a);
+      case "search_youtube": {
+        const query = String(a.query ?? "").trim();
+        const shouldOpen = a.open === true;
+        try {
+          let data: Record<string, unknown>;
+          if (!query) {
+            if (!shouldOpen) return { ok: false, error: "No search query." };
+            data = { ok: true, results: [] };
+          } else {
+            const res = await fetch("/api/youtube", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ query }),
+            });
+            data = await res.json();
+          }
+          if (shouldOpen && data.ok) {
+            const results = Array.isArray(data.results) ? (data.results as { url?: string }[]) : [];
+            const firstUrl = typeof results[0]?.url === "string" ? results[0].url : "";
+            const target = !query ? "https://www.youtube.com/" : firstUrl || `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+            let opened = false;
+            try {
+              const win = window.open(target, "_blank", "noopener,noreferrer");
+              opened = Boolean(win);
+            } catch {
+              opened = false;
+            }
+            return { ...data, opened, openedUrl: opened ? target : undefined };
+          }
+          return data;
+        } catch (e) {
+          return { ok: false, error: `YouTube search failed: ${String(e).slice(0, 80)}` };
+        }
+      }
       default:
         return { ok: false, error: `Unknown tool: ${call.name}` };
     }
-  }, [commitTodos]);
+  }, [commitTodos, runGoogleTool]);
 
   // ---- Scheduled task runner (Asia/Karachi) ----
   // Checks every 10s for tasks whose scheduledAt has passed. Each due task is
@@ -539,8 +697,8 @@ export default function Home() {
     if (!q) return;
     const rid = `sched-${Date.now()}`;
     q.start(rid);
-    void q.fetchSentence(msg, rid).then(() => q.finishStream());
-  }, []);
+    void q.fetchSentence(msg, rid, lang).then(() => q.finishStream(rid));
+  }, [lang]);
 
   // Calls /api/task which performs the task for real (function calling + tools).
   // Retries on 429 / 503 / network errors with short backoff; throws on failure
@@ -550,6 +708,7 @@ export default function Home() {
       title: task.title || task.text,
       details: task.details || "",
       context: {
+        lang,
         datetime: karachiISO(),
         city: cityRef.current || null,
         weather,
@@ -603,7 +762,7 @@ export default function Home() {
       }
     }
     throw new Error(lastErr);
-  }, [weather]);
+  }, [weather, lang]);
 
   const schedulerTick = useCallback(async () => {
     if (!schedulerReadyRef.current) return;
@@ -676,186 +835,149 @@ export default function Home() {
       el.scrollTop = el.scrollHeight;
     });
     return () => cancelAnimationFrame(raf);
-  }, [turns, thinking, activeThreadId, chatCollapsed]);
+  }, [turns, thinking, activeThreadId, chatCollapsed, confirmCards]);
 
-  // Single persistent SpeakQueue bound to the <audio> element, plus the
-  // one-time Urdu greeting. Both live in one effect so the greeting always
-  // runs against the live queue instance. React StrictMode dev double-invokes
-  // effects: the first mount's queue is destroyed before its audio plays, and
-  // the second mount recreates the queue and re-greets — so it plays once.
+  // One persistent Web Audio graph plays streamed Deepgram PCM directly.
   useEffect(() => {
-    if (!audioRef.current) return;
-    const audio = audioRef.current;
-
-    // Web Audio analyser to drive Basanti's mouth from the audio that is
-    // actually playing. The rAF meter runs only while audio plays, and the
-    // amplitude resets to 0 on pause / end / interruption.
-    let audioCtx: AudioContext | null = null;
-    let srcNode: MediaElementAudioSourceNode | null = null;
-    let analyser: AnalyserNode | null = null;
     let rafId = 0;
-    const data = new Uint8Array(256);
-    const stopMeter = () => {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-      setAmplitude(0);
+    let q: SpeakQueue;
+    const publishCaption = (replyId: string, text: string) => {
+      setTurns((current) => current.map((turn) =>
+        turn.streaming && turn.replyId === replyId ? { ...turn, text } : turn
+      ));
     };
-    // Browsers start AudioContext suspended until a user gesture. If audio is
-    // routed through a suspended context it can stay silent, so resume it on
-    // every gesture and whenever playback starts.
-    const resumeCtx = () => {
-      if (audioCtx && audioCtx.state !== "running") {
-        void audioCtx.resume().catch(() => {});
-      }
-    };
-    const onUserGesture = () => resumeCtx();
-    window.addEventListener("pointerdown", onUserGesture);
-    window.addEventListener("keydown", onUserGesture);
-    window.addEventListener("touchstart", onUserGesture);
+    try {
+      q = new SpeakQueue({
+        onChunkStart: (text, replyId) => {
+          if (assistantReplyRef.current?.id !== replyId) return;
+          const base = captionTextRef.current;
+          captionChunkRef.current = { id: replyId, text, base, visibleWords: 1 };
+          const firstWord = text.trim().split(/\s+/u)[0] || "";
+          publishCaption(replyId, [base, firstWord].filter(Boolean).join(" "));
+        },
+        onChunkProgress: (text, playedMs, totalMs, replyId) => {
+          if (assistantReplyRef.current?.id !== replyId) return;
+          let chunk = captionChunkRef.current;
+          if (!chunk || chunk.id !== replyId || chunk.text !== text) {
+            chunk = { id: replyId, text, base: captionTextRef.current, visibleWords: 0 };
+            captionChunkRef.current = chunk;
+          }
+          const words = text.trim().split(/\s+/u).filter(Boolean);
+          if (!words.length) return;
+          const ratio = totalMs > 0 ? playedMs / totalMs : playedMs / (words.length * 310);
+          const visible = Math.min(words.length, Math.max(1, Math.ceil(ratio * words.length)));
+          if (visible <= chunk.visibleWords) return;
+          chunk.visibleWords = visible;
+          publishCaption(replyId, [chunk.base, words.slice(0, visible).join(" ")].filter(Boolean).join(" "));
+        },
+        onChunkEnd: (text, replyId) => {
+          if (assistantReplyRef.current?.id !== replyId) return;
+          const chunk = captionChunkRef.current;
+          const base = chunk?.id === replyId ? chunk.base : captionTextRef.current;
+          captionTextRef.current = [base, text.trim()].filter(Boolean).join(" ");
+          captionChunkRef.current = null;
+          publishCaption(replyId, captionTextRef.current);
+        },
+        onTurnFinished: (replyId) => finalizeAssistantReply(replyId, false),
+        onTurnCancelled: (replyId) => finalizeAssistantReply(replyId, true),
+        onPlayStart: () => {
+          setSpeaking(true);
+          if (!rafId) rafId = requestAnimationFrame(tickAmplitude);
+        },
+        onPlayEnd: () => {
+          setSpeaking(false);
+          if (rafId) cancelAnimationFrame(rafId);
+          rafId = 0;
+          setAmplitude(0);
+        },
+        onFirstTtsChunk: (ms) => {
+          const t = turnTimingRef.current;
+          if (t.ttsLogged) return;
+          t.ttsLogged = true;
+          console.log(`[timing] first TTS chunk +${ms}ms from turn end`);
+        },
+        onFirstAudioPlayed: (ms) => {
+          const t = turnTimingRef.current;
+          if (t.audioLogged) return;
+          t.audioLogged = true;
+          console.log(`[timing] first audio played +${ms}ms from turn end`);
+        },
+        onError: (msg) => {
+          setError(msg);
+          pulseAvatar("error");
+        },
+        onMetrics: (m) => {
+          const t = inflightTimingRef.current;
+          setLastTiming({
+            sttMs: t.sttMs,
+            geminiTtftMs: t.geminiTtftMs,
+            geminiTotalMs: t.geminiTotalMs,
+            ttsMs: m.ttsMs,
+            firstAudioMs: m.firstAudioMs,
+            speakTotalMs: m.totalMs,
+          });
+          console.log(`[timing] TTS streams [${m.ttsMs.join(", ")}]ms | first-audio ${m.firstAudioMs}ms | speak-total ${m.totalMs}ms`);
+        },
+      });
+    } catch {
+      setError("Audio playback is not supported in this browser.");
+      return;
+    }
+    speakQueueRef.current = q;
+    void fetch("/api/warm", { method: "POST", cache: "no-store" }).catch(() => {});
 
-    const tickAmplitude = () => {
-      if (!analyser) {
+    function tickAmplitude() {
+      const analyser = q.audioAnalyser;
+      if (!q.isPlaying) {
         rafId = 0;
+        setAmplitude(0);
         return;
       }
-      // Close the mouth the moment audio stops, pauses or is interrupted.
-      if (audio.paused || audio.ended) {
-        stopMeter();
-        return;
-      }
-      // Time-domain RMS = actual playback volume (0..1), independent of pitch.
+      const data = new Uint8Array(analyser.fftSize);
       analyser.getByteTimeDomainData(data);
       let sumSq = 0;
       for (let i = 0; i < data.length; i++) {
         const v = (data[i] - 128) / 128;
         sumSq += v * v;
       }
-      const rms = Math.sqrt(sumSq / data.length);
-      setAmplitude(Math.min(1, rms * 2.8));
-      rafId = requestAnimationFrame(tickAmplitude);
-    };
-    const startMeter = () => {
-      if (!rafId && analyser) {
-        rafId = requestAnimationFrame(tickAmplitude);
-      }
-    };
-    const ensureAnalyser = () => {
-      if (analyser || !audio) return;
-      try {
-        const Ctx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext })
-            .webkitAudioContext;
-        audioCtx = new Ctx();
-        srcNode = audioCtx.createMediaElementSource(audio);
-        analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 256;
-        analyser.smoothingTimeConstant = 0.75;
-        srcNode.connect(analyser);
-        analyser.connect(audioCtx.destination);
-        analyserRef.current = analyser;
-        resumeCtx();
-      } catch {
-        // Some browsers block creating a source twice; non-fatal — audio still
-        // plays through the <audio> element directly, mouth stays closed.
-      }
-    };
-    const onAudioStop = () => stopMeter();
-    // The analyser must start on the "playing" event: onPlayStart fires BEFORE
-    // audio.src is set and audio.play() runs, when audio.paused is still true.
-    const onAudioPlaying = () => {
-      resumeCtx();
-      startMeter();
-    };
-    audio.addEventListener("playing", onAudioPlaying);
-    audio.addEventListener("pause", onAudioStop);
-    audio.addEventListener("ended", onAudioStop);
-    audio.addEventListener("emptied", onAudioStop);
-    audio.addEventListener("abort", onAudioStop);
-    audio.addEventListener("error", onAudioStop);
-
-    const q = new SpeakQueue(audio, {
-      onPlayStart: () => {
-        ensureAnalyser();
-        resumeCtx();
-        setSpeaking(true);
-        startMeter();
-      },
-      onPlayEnd: () => {
-        setSpeaking(false);
-        stopMeter();
-      },
-      onError: (msg) => {
-        setError(msg);
-        pulseAvatar("error");
-      },
-      onMetrics: (m) => {
-        const t = inflightTimingRef.current;
-        setLastTiming({
-          sttMs: t.sttMs,
-          geminiTtftMs: t.geminiTtftMs,
-          geminiTotalMs: t.geminiTotalMs,
-          ttsMs: m.ttsMs,
-          firstAudioMs: m.firstAudioMs,
-          speakTotalMs: m.totalMs,
-        });
-        console.log(
-          `[timing] STT ${t.sttMs ?? "–"}ms | Gemini TTFT ${t.geminiTtftMs ?? "–"}ms total ${t.geminiTotalMs ?? "–"}ms | TTS [${m.ttsMs.join(", ")}]ms | first-audio ${m.firstAudioMs}ms | speak-total ${m.totalMs}ms`
-        );
-      },
-    });
-    speakQueueRef.current = q;
-
-    // Greeting: no hardcoded text — ask the API to greet the user. This keeps
-    // every Basanti message (including the greeting) flowing from the model,
-    // so wording, tone, and script are always the model's, never hand-written.
-    // Only greet once per browser session (survives refresh, resets on a new
-    // tab/login) so refreshing the page does not re-play the salam.
-    if (unlocked && !greetedRef.current) {
-      greetedRef.current = true;
-      let alreadyGreeted = false;
-      try {
-        alreadyGreeted = sessionStorage.getItem("basanti-greeted") === "1";
-      } catch {
-        /* storage unavailable — treat as not greeted */
-      }
-      if (!alreadyGreeted) {
-        try {
-          sessionStorage.setItem("basanti-greeted", "1");
-        } catch {
-          /* ignore */
+      const next = Math.min(1, Math.sqrt(sumSq / data.length) * 2.8);
+      const now = performance.now();
+      if (now - lastAmpAtRef.current >= 50) {
+        lastAmpAtRef.current = now;
+        if (Math.abs(next - lastAmpRef.current) >= 0.02 || next === 0) {
+          lastAmpRef.current = next;
+          setAmplitude(next);
         }
+      }
+      rafId = requestAnimationFrame(tickAmplitude);
+    }
+
+    // The zero-delay task survives React StrictMode's effect probe, but mic
+    // clicks cancel it synchronously so Basanti never talks over the user.
+    if (unlocked && !greetedRef.current) {
+      let alreadyGreeted = false;
+      try { alreadyGreeted = sessionStorage.getItem("basanti-greeted") === "1"; } catch { /* ignore */ }
+      if (!alreadyGreeted) {
         const h = new Date().getHours();
         const tod = h < 12 ? "subah" : h < 18 ? "dopehar" : "shaam";
-        // Fire-and-forget; send() handles streaming, TTS, and thread storage.
-        setTimeout(() => sendRef.current(`Assalam o alaikum, ${tod} ki greeting do`), 300);
+        greetingTimeoutRef.current = window.setTimeout(() => {
+          greetingTimeoutRef.current = null;
+          if (listeningActiveRef.current) return;
+          greetedRef.current = true;
+          try { sessionStorage.setItem("basanti-greeted", "1"); } catch { /* ignore */ }
+          void sendRef.current(`Assalam o alaikum, ${tod} ki greeting do`);
+        }, 0);
       }
     }
 
     return () => {
+      if (greetingTimeoutRef.current !== null) window.clearTimeout(greetingTimeoutRef.current);
+      greetingTimeoutRef.current = null;
       q.destroy();
-      cancelAnimationFrame(rafId);
-      window.removeEventListener("pointerdown", onUserGesture);
-      window.removeEventListener("keydown", onUserGesture);
-      window.removeEventListener("touchstart", onUserGesture);
-      audio.removeEventListener("playing", onAudioPlaying);
-      audio.removeEventListener("pause", onAudioStop);
-      audio.removeEventListener("ended", onAudioStop);
-      audio.removeEventListener("emptied", onAudioStop);
-      audio.removeEventListener("abort", onAudioStop);
-      audio.removeEventListener("error", onAudioStop);
-      try {
-        srcNode?.disconnect();
-        analyser?.disconnect();
-        void audioCtx?.close();
-      } catch {
-        /* ignore */
-      }
-      analyserRef.current = null;
+      if (rafId) cancelAnimationFrame(rafId);
+      if (speakQueueRef.current === q) speakQueueRef.current = null;
     };
-  }, [unlocked, appendThreadMessage, pulseAvatar]);
+  }, [unlocked, pulseAvatar, finalizeAssistantReply]);
 
   const pushHistory = useCallback((): { role: "user" | "model"; text: string }[] => {
     return turns
@@ -864,41 +986,25 @@ export default function Home() {
       .map((t) => ({ role: t.who === "you" ? "user" : "model", text: t.text }));
   }, [turns]);
 
-  const flushPendingSentences = useCallback((replyId: string) => {
-    const q = speakQueueRef.current;
-    if (!q) return;
-    const pending = pendingSentencesRef.current;
-    if (pending.length === 0) return;
-    for (const s of pending) void q.fetchSentence(s, replyId);
-    pendingSentencesRef.current = [];
-  }, []);
-
-  const onStreamedText = useCallback(
-    (fullReply: string, replyId: string) => {
-      // Split into complete sentences; the last (still-growing) chunk is held
-      // back until it too ends in punctuation. This lets Basanti start speaking
-      // the first sentence as soon as it's complete — while the rest streams.
-      // Roman Urdu ([roman] ...) lines are display-only: strip before speaking.
-      const sentences = splitSentences(speakableText(fullReply));
-      for (const s of sentences.slice(0, -1)) {
-        if (s.length > 1 && !pendingSentencesRef.current.includes(s)) {
-          pendingSentencesRef.current.push(s);
-        }
-      }
-      void flushPendingSentences(replyId);
-    },
-    [flushPendingSentences]
-  );
-
   // Core chat: streams deltas, handles tool_calls, and if the model issued
   // function calls, executes them locally and sends a follow-up request with
-  // the function responses so Gemini can produce the final spoken reply.
+  // the function responses so the LLM can produce the final spoken reply.
+  // Text-mode sends (typed) stream text only — no audio is fetched or played.
   const send = useCallback(
-    async (raw: string) => {
+    async (raw: string, opts?: SendOpts) => {
+      const source = opts?.source ?? "greeting";
+      const speakThisReply = source !== "text";
       const userText = raw.trim();
       if (!userText) return;
       setError(null);
       setLastTiming(null);
+      chatAbortRef.current?.abort();
+      const requestController = new AbortController();
+      chatAbortRef.current = requestController;
+      const speechEndAt = pendingSpeechEndRef.current || performance.now();
+      pendingSpeechEndRef.current = 0;
+      turnTimingRef.current = { speechEndAt, llmLogged: false, ttsLogged: false, audioLogged: false };
+      console.log(`[timing] turn end → request start +${Math.round(performance.now() - speechEndAt)}ms`);
       const history = pushHistory();
       const ctx = buildContext();
       // Persist the user message to the active thread (auto-titles it).
@@ -918,18 +1024,39 @@ export default function Home() {
       setThinking(true);
       turnStartRef.current = performance.now();
 
-      setTurns((t) => [...t, { who: "basanti", text: "", streaming: true }]);
-      pendingSentencesRef.current = [];
       inflightTimingRef.current = {};
 
       const replyId = nextReplyId();
       const q = speakQueueRef.current;
-      if (q) q.start(replyId);
+      if (q && speakThisReply) q.start(replyId, speechEndAt);
+      assistantReplyRef.current = { id: replyId, threadId: aid, text: "" };
+      captionTextRef.current = "";
+      captionChunkRef.current = null;
+      setTurns((t) => [...t, { who: "basanti", text: "", streaming: true, replyId }]);
 
       let fullReply = "";
+      let queuedChars = 0;
+      let firstSpeechQueued = false;
+      const queueSpeech = (finished = false) => {
+        const marker = fullReply.indexOf("[roman]");
+        const spoken = marker === -1 ? fullReply : fullReply.slice(0, marker);
+        let chunk;
+        while ((chunk = takeSpeechChunk(spoken.slice(queuedChars), finished || marker !== -1))) {
+          if (!firstSpeechQueued) {
+            firstSpeechQueued = true;
+            console.log(
+              `[timing] first sentence queued for TTS +${Math.round(performance.now() - speechEndAt)}ms from turn end`
+            );
+          }
+          void q?.fetchSentence(chunk.text, replyId, lang);
+          queuedChars += chunk.consumed;
+        }
+      };
       let geminiTtftMs: number | undefined;
       let geminiTotalMs: number | undefined;
       let pendingToolCalls: ToolCall[] = [];
+      let servedProvider: "gemini" | "groq" | undefined;
+      let servedModel: string | undefined;
 
       try {
         // Phase 1: initial request (with tools). May return text, tool calls, or both.
@@ -937,10 +1064,11 @@ export default function Home() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ text: userText, history, context: ctx }),
+          signal: requestController.signal,
         });
-        if (!res.ok || !res.body) {
-          const j = await res.json().catch(() => ({}));
-          setError(j.error || j.detail || "Chat fail ho gaya. Baad me try karein.");
+        if (!res?.ok || !res.body) {
+          const j = await res?.json().catch(() => ({}));
+          if (!requestController.signal.aborted) setError(j?.error || j?.detail || "Basanti could not reply. Try again.");
           setThinking(false);
           setTurns((t) => t.filter((x) => !x.streaming));
           return;
@@ -968,24 +1096,30 @@ export default function Home() {
                 continue;
               }
               if (obj.t === "delta" && obj.text) {
+                if (!turnTimingRef.current.llmLogged) {
+                  turnTimingRef.current.llmLogged = true;
+                  console.log(`[timing] first LLM token +${Math.round(performance.now() - turnTimingRef.current.speechEndAt)}ms from turn end`);
+                }
                 fullReply += obj.text;
-                setTurns((t) => {
-                  const idx = t.findIndex((x) => x.streaming);
-                  if (idx === -1) return t;
-                  const copy = t.slice();
-                  copy[idx] = { ...copy[idx], text: fullReply };
-                  return copy;
-                });
-                onStreamedText(fullReply, replyId);
+                if (assistantReplyRef.current?.id === replyId) assistantReplyRef.current.text = fullReply;
+                queueSpeech();
               } else if (obj.t === "tool_calls") {
                 pendingToolCalls = obj.calls as ToolCall[];
               } else if (obj.t === "done") {
                 geminiTtftMs = obj.geminiTtftMs;
                 geminiTotalMs = obj.geminiTotalMs;
+                servedProvider = obj.provider === "groq" ? "groq" : obj.provider === "gemini" ? "gemini" : undefined;
+                servedModel = typeof obj.model === "string" ? obj.model : undefined;
                 inflightTimingRef.current.geminiTtftMs = geminiTtftMs;
                 inflightTimingRef.current.geminiTotalMs = geminiTotalMs;
+                // Badge the streaming bubble with the provider that answered.
+                setTurns((current) => current.map((turn) =>
+                  turn.streaming && turn.replyId === replyId
+                    ? { ...turn, provider: servedProvider, model: servedModel, fallback: obj.fallback === true }
+                    : turn
+                ));
               } else if (obj.t === "error") {
-                setError(`Gemini error: ${obj.status}${obj.detail ? " — " + obj.detail : ""}`);
+                setError(obj.detail || "Basanti could not reply. Please try again.");
               }
             }
           }
@@ -1007,8 +1141,9 @@ export default function Home() {
 
           // Rebuild context AFTER tools ran (todos/weather may have changed).
           const ctx2 = buildContext();
-          // Reset the streaming bubble for the model's follow-up reply.
+          // The tool follow-up starts a fresh text stream within this turn.
           fullReply = "";
+          queuedChars = 0;
 
           // Phase 2 must replay the original user text so Gemini sees
           // user -> model(functionCall) -> user(functionResponse).
@@ -1022,10 +1157,11 @@ export default function Home() {
               toolCalls: calls,
               toolResults,
             }),
+            signal: requestController.signal,
           });
           if (!res.ok || !res.body) {
             const j = await res.json().catch(() => ({}));
-            setError(j.error || j.detail || "Chat fail ho gaya. Baad me try karein.");
+            setError(j.error || j.detail || "Chat failed. Please try again.");
             setThinking(false);
             setTurns((t) => t.filter((x) => !x.streaming));
             return;
@@ -1033,67 +1169,52 @@ export default function Home() {
           await readSSE(res);
         }
 
-        if (lang === "ur-PK" && fullReply && hasDevanagari(fullReply)) {
-          console.warn("[lang] reply contained Devanagari characters — model may have used Hindi script");
+        if (assistantReplyRef.current?.id === replyId) {
+          assistantReplyRef.current.text = fullReply.trim();
+          assistantReplyRef.current.provider = servedProvider;
+          assistantReplyRef.current.model = servedModel;
         }
-
-        setTurns((t) => {
-          const idx = t.findIndex((x) => x.streaming);
-          if (idx === -1) return t;
-          const copy = t.slice();
-          copy[idx] = { who: "basanti", text: fullReply.trim() || "…", streaming: false };
-          return copy;
-        });
         setThinking(false);
 
-        // Persist the final Basanti reply to the active thread.
-        const finalText = fullReply.trim() || "…";
-        pulseAvatar("done");
-        const aid2 = activeThreadIdRef.current;
-        if (aid2) {
-          const now = Date.now();
-          const next = threadsRef.current.map((t) =>
-            t.id === aid2
-              ? { ...t, messages: [...t.messages, { who: "basanti" as const, text: finalText, at: now }], updatedAt: now }
-              : t
-          );
-          commitThreads(next);
-        }
+        if (speakThisReply) {
+          // Text stays hidden until corresponding Deepgram audio is playing.
+          // Speak the rest, even if the model omitted final punctuation.
+          queueSpeech(true);
 
-        // Every reply must be spoken: flush any remaining sentence.
-        // Roman line is display-only — strip it before speaking.
-        const finalSentences = splitSentences(speakableText(fullReply));
-        const last = finalSentences[finalSentences.length - 1];
-        if (last && last.length > 1) {
-          const q2 = speakQueueRef.current;
-          if (q2 && !pendingSentencesRef.current.includes(last)) {
-            void q2.fetchSentence(last, replyId);
+          const sttMs = sttStartRef.current
+            ? Math.round(turnStartRef.current - sttStartRef.current)
+            : undefined;
+          inflightTimingRef.current.sttMs = sttMs;
+
+          const sq = speakQueueRef.current;
+          if (sq) {
+            setLastTiming({ sttMs, geminiTtftMs, geminiTotalMs });
+            console.log(
+              `[timing] STT ${sttMs ?? "–"}ms | LLM TTFT ${geminiTtftMs ?? "–"}ms total ${geminiTotalMs ?? "–"}ms (audio pending)`
+            );
+            sq.finishStream(replyId);
+          } else {
+            setLastTiming({ sttMs, geminiTtftMs, geminiTotalMs });
           }
-        }
-        pendingSentencesRef.current = [];
-
-        const sttMs = sttStartRef.current
-          ? Math.round(turnStartRef.current - sttStartRef.current)
-          : undefined;
-        inflightTimingRef.current.sttMs = sttMs;
-
-        const sq = speakQueueRef.current;
-        if (sq) {
-          setLastTiming({ sttMs, geminiTtftMs, geminiTotalMs });
-          console.log(
-            `[timing] STT ${sttMs ?? "–"}ms | Gemini TTFT ${geminiTtftMs ?? "–"}ms total ${geminiTotalMs ?? "–"}ms (audio pending)`
-          );
-          sq.finishStream();
         } else {
+          // Text mode: no audio was queued — finalize the reply immediately.
+          const sttMs = sttStartRef.current
+            ? Math.round(turnStartRef.current - sttStartRef.current)
+            : undefined;
+          inflightTimingRef.current.sttMs = sttMs;
           setLastTiming({ sttMs, geminiTtftMs, geminiTotalMs });
+          console.log(`[timing] STT ${sttMs ?? "–"}ms | LLM TTFT ${geminiTtftMs ?? "–"}ms total ${geminiTotalMs ?? "–"}ms | text-only (no TTS)`);
+          finalizeAssistantReply(replyId, false);
         }
       } catch {
-        setError("Network masla. Dobara koshish karein.");
+        if (!requestController.signal.aborted) setError("Network error. Please try again.");
         setThinking(false);
         setTurns((t) => t.filter((x) => !x.streaming));
+      } finally {
+        if (chatAbortRef.current === requestController) chatAbortRef.current = null;
       }
     },
-    [onStreamedText, pushHistory, buildContext, executeTool, lang, nextReplyId, commitThreads, pulseAvatar]
+    [pushHistory, buildContext, executeTool, lang, nextReplyId, commitThreads, pulseAvatar, finalizeAssistantReply]
   );
   sendRef.current = send;
 
@@ -1105,171 +1226,224 @@ export default function Home() {
     }
   }, [pendingPrompt]);
 
-  // ---- Mic: continuous speech recognition with smart end-of-speech ----
-  // Basanti keeps listening across breaths and thinking pauses. She only ends
-  // your turn after END_OF_SPEECH_SILENCE_MS of complete silence, or when you
-  // end it yourself (mic click / Enter / Send). Interim results are shown live
-  // so you can see she is still listening. If the browser stops recognition on
-  // its own (no-speech / timeout), it restarts automatically without losing the
-  // words already collected.
-  const clearSilenceTimer = useCallback(() => {
-    if (silenceTimerRef.current) {
-      clearTimeout(silenceTimerRef.current);
-      silenceTimerRef.current = null;
+  // ---- Mic: continuous Deepgram Nova-3 streaming STT ----
+  // The mic stays open in continuous listening: partial words show up live in
+  // the transcript line, a turn ends after 500ms of local VAD silence (resuming
+  // speech cancels the countdown and continues the same utterance), and
+  // speaking over Basanti or pressing the mic barges in instantly.
+  const currentTranscript = useCallback(() => joinTranscript(committedRef.current, interimRef.current), []);
+
+  const resetTranscript = useCallback(() => {
+    committedRef.current = "";
+    interimRef.current = "";
+    setLiveTranscript("");
+  }, []);
+
+  const finishVoiceTurn = useCallback(
+    (reason: "silence" | "manual") => {
+      const transcript = currentTranscript().trim();
+      awaitingSpeechRef.current = true;
+      resetTranscript();
+      if (!transcript) {
+        silenceStartAtRef.current = 0;
+        return;
+      }
+      const now = performance.now();
+      pendingSpeechEndRef.current = now;
+      const silenceAt = silenceStartAtRef.current;
+      silenceStartAtRef.current = 0;
+      console.log(
+        `[timing] turn end (${reason})${silenceAt ? ` +${Math.round(now - silenceAt)}ms from silence start` : ""}`
+      );
+      void sendRef.current(transcript, { source: "voice" });
+    },
+    [currentTranscript, resetTranscript]
+  );
+
+  const prefetchDeepgramToken = useCallback(async () => {
+    try {
+      const res = await fetch("/api/deepgram/token", { method: "POST", cache: "no-store" });
+      const j = await res.json().catch(() => ({}));
+      if (j?.ok && typeof j.token === "string") {
+        tokenRef.current = {
+          token: j.token,
+          expiresAt: Date.now() + (Number(j.expiresIn) || 60) * 1000,
+        };
+      }
+    } catch {
+      /* server-bridge streaming will be used */
     }
   }, []);
 
-  const finishListening = useCallback(
-    (reason: "silence" | "manual" | "external") => {
-      clearSilenceTimer();
-      if (!listeningActiveRef.current) return;
-      listeningActiveRef.current = false;
-      setWaiting(false);
-      setListening(false);
-      // Stop the recognizer (idempotent). We set the active flag false first so
-      // our own onend handler treats this as an intentional stop and does NOT
-      // auto-restart.
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        /* ignore */
-      }
-      const transcript = (finalTranscriptRef.current + " " + interimTranscriptRef.current).trim();
-      finalTranscriptRef.current = "";
-      interimTranscriptRef.current = "";
-      setLiveTranscript("");
-      if (reason === "external") return;
-      if (!transcript) return;
-      // Put the complete message into the input and send it once.
-      setText(transcript);
-      void send(transcript);
-    },
-    [clearSilenceTimer, send]
-  );
+  const startStreamRef = useRef<() => void>(() => {});
 
-  const buildRec = useCallback(() => {
-    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SR) return null;
-    const rec = new SR();
-    rec.lang = micLang(lang);
-    // Continuous + interim so we collect everything the user says into one
-    // message and can show the live transcript.
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.maxAlternatives = 1;
+  const startStream = useCallback(() => {
+    if (streamRef.current) return;
+    const cached = tokenRef.current;
+    const token = cached && cached.expiresAt > Date.now() + 2000 ? cached.token : undefined;
+    const session = new DeepgramStreamSession({ token, language: "multi" });
+    streamRef.current = session;
 
-    rec.onresult = (e: any) => {
-      // Rebuild final + interim from the full results list each time. This
-      // avoids duplication and keeps correct ordering. After an auto-restart
-      // the browser may reset its results list, so we keep any final text we
-      // already collected before this restart and prepend it.
-      let finalText = "";
-      let interimText = "";
-      for (let i = 0; i < e.results.length; i++) {
-        const r = e.results[i];
-        const t = r[0]?.transcript || "";
-        if (r.isFinal) {
-          finalText += t;
-        } else {
-          interimText += t;
-        }
-      }
-      // If the restarted results list lost our earlier final text (empty
-      // list but we had speech before), keep what we already captured.
-      if (!finalText && finalTranscriptRef.current) {
-        finalText = finalTranscriptRef.current;
-      }
-      finalTranscriptRef.current = finalText;
-      interimTranscriptRef.current = interimText;
-      const combined = (finalText + interimText).trim();
-      setLiveTranscript(combined);
-
-      // Time-based end-of-speech: every time we receive ANY result (interim
-      // or final — i.e. the user is still actively speaking), reset the 3s
-      // silence countdown. Chrome often keeps Urdu results as interim and
-      // never marks them final, so relying on isFinal would mean the timer
-      // never starts and Basanti would never send on her own.
-      if (combined) {
-        clearSilenceTimer();
-        setWaiting(false);
-        silenceTimerRef.current = setTimeout(() => {
-          void finishListening("silence");
-        }, END_OF_SPEECH_SILENCE_MS);
+    const handleSpeechStart = () => {
+      awaitingSpeechRef.current = false;
+      silenceStartAtRef.current = 0;
+      sttStartRef.current = performance.now();
+      const active =
+        speakingRef.current ||
+        thinkingRef.current ||
+        Boolean(chatAbortRef.current) ||
+        greetingTimeoutRef.current !== null;
+      if (active) {
+        console.log("[timing] barge-in (user speech)");
+        bargeIn();
       }
     };
 
-    rec.onerror = (e: any) => {
-      // "no-speech" and "aborted" are expected during continuous listening.
-      // "not-allowed" / "service-not-allowed" are real permission failures.
-      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
-        listeningActiveRef.current = false;
-        setListening(false);
-        setWaiting(false);
-        setError("Microphone permission denied. Allow mic access and try again.");
-        return;
-      }
-      // Other transient errors (no-speech, network, audio) — let onend restart.
-    };
-
-    rec.onend = () => {
-      // If the user (or finishListening) ended the turn, do not restart.
-      if (!listeningActiveRef.current) {
-        setListening(false);
-        setWaiting(false);
-        return;
-      }
-      // Browser stopped recognition on its own (timeout / no-speech). Restart
-      // it automatically, keeping the words already collected. A small delay
-      // avoids hammering the API on repeated no-speech errors.
-      setTimeout(() => {
-        if (!listeningActiveRef.current) return;
-        try {
-          rec.start();
-        } catch {
+    void session
+      .start({
+        onSpeechStarted: handleSpeechStart,
+        onSilenceStarted: () => {
+          silenceStartAtRef.current = performance.now();
+          console.log("[timing] silence start");
+        },
+        onTurnEnded: () => {
+          finishVoiceTurn("silence");
+        },
+        onTranscript: (transcript, isFinal) => {
+          if (!listeningActiveRef.current) return;
+          if (awaitingSpeechRef.current) {
+            // Drop late finals from the previous utterance; an interim result
+            // means new speech even if local VAD was late.
+            if (isFinal) return;
+            handleSpeechStart();
+          }
+          if (isFinal) {
+            if (transcript.trim()) {
+              committedRef.current = joinTranscript(committedRef.current, transcript);
+            }
+            interimRef.current = "";
+          } else {
+            interimRef.current = transcript;
+          }
+          setLiveTranscript(currentTranscript());
+        },
+        onError: (msg) => {
+          if (streamRef.current === session) streamRef.current = null;
+          session.stop();
           listeningActiveRef.current = false;
           setListening(false);
-          setWaiting(false);
+          resetTranscript();
+          setError(msg);
+        },
+        onClose: () => {
+          if (streamRef.current === session) streamRef.current = null;
+          if (listeningActiveRef.current && restartTimerRef.current === null) {
+            restartTimerRef.current = window.setTimeout(() => {
+              restartTimerRef.current = null;
+              if (listeningActiveRef.current && !streamRef.current) startStreamRef.current();
+            }, 300);
+          }
+        },
+      })
+      .then((ok) => {
+        if (ok) return;
+        if (streamRef.current === session) streamRef.current = null;
+        if (listeningActiveRef.current) {
+          listeningActiveRef.current = false;
+          setListening(false);
+          resetTranscript();
         }
-      }, 200);
-    };
-
-    return rec;
-  }, [lang, clearSilenceTimer, finishListening]);
-
-  const startListening = useCallback(() => {
-    // Barge-in: stop Basanti mid-sentence and listen to the user.
-    bargeIn();
-    setError(null);
-    // If already listening, the mic click ends the turn immediately and sends.
-    if (listeningActiveRef.current) {
-      finishListening("manual");
-      return;
-    }
-    const rec = buildRec();
-    if (!rec) {
-      setError("Speech recognition not supported in this browser. Use the text box.");
-      return;
-    }
-    recognitionRef.current = rec;
-    finalTranscriptRef.current = "";
-    interimTranscriptRef.current = "";
-    setLiveTranscript("");
-    sttStartRef.current = performance.now();
-    listeningActiveRef.current = true;
-    setListening(true);
-    setWaiting(false);
-    try {
-      rec.start();
-    } catch {
-      listeningActiveRef.current = false;
-      setListening(false);
-      setError("Could not start the microphone. Try again.");
-    }
-  }, [bargeIn, buildRec, finishListening]);
+      });
+  }, [bargeIn, currentTranscript, finishVoiceTurn, resetTranscript]);
+  startStreamRef.current = startStream;
 
   const stopListening = useCallback(() => {
-    finishListening("manual");
-  }, [finishListening]);
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
+    listeningActiveRef.current = false;
+    setListening(false);
+    const session = streamRef.current;
+    streamRef.current = null;
+    session?.stop();
+    // Manual stop still sends whatever was captured so far.
+    if (currentTranscript().trim()) {
+      finishVoiceTurn("manual");
+    } else {
+      resetTranscript();
+    }
+  }, [currentTranscript, finishVoiceTurn, resetTranscript]);
+
+  const startListening = useCallback(() => {
+    if (listeningActiveRef.current) return;
+    if (
+      speakingRef.current ||
+      thinkingRef.current ||
+      Boolean(chatAbortRef.current) ||
+      greetingTimeoutRef.current !== null
+    ) {
+      bargeIn();
+    }
+    setError(null);
+    listeningActiveRef.current = true;
+    awaitingSpeechRef.current = true;
+    silenceStartAtRef.current = 0;
+    resetTranscript();
+    setListening(true);
+    startStream();
+  }, [bargeIn, resetTranscript, startStream]);
+
+  const handleMicClick = useCallback(() => {
+    // Pressing the mic while Basanti is speaking/thinking stops her instantly
+    // and keeps listening on; otherwise it toggles continuous listening.
+    if (
+      speakingRef.current ||
+      thinkingRef.current ||
+      Boolean(chatAbortRef.current) ||
+      greetingTimeoutRef.current !== null
+    ) {
+      bargeIn();
+      if (!listeningActiveRef.current) startListening();
+      return;
+    }
+    if (listeningActiveRef.current) {
+      stopListening();
+      return;
+    }
+    startListening();
+  }, [bargeIn, startListening, stopListening]);
+
+  useEffect(() => {
+    void prefetchDeepgramToken();
+  }, [prefetchDeepgramToken]);
+
+  useEffect(() => {
+    return () => {
+      if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+      streamRef.current?.stop();
+      streamRef.current = null;
+    };
+  }, []);
+
+  // ---- Google connection state (sidebar widget + tool gating) ----
+  useEffect(() => afterMainScreen(() => {
+    void fetch("/api/google/status", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((j) => setGoogleStatus({ connected: Boolean(j?.connected), email: j?.email ?? null }))
+      .catch(() => setGoogleStatus({ connected: false, email: null }));
+    // Re-read on OAuth return (?google=connected).
+  }), []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const q = new URLSearchParams(window.location.search).get("google");
+    if (!q) return;
+    window.history.replaceState({}, "", "/app");
+    if (q === "connected") setGoogleStatus((s) => ({ connected: true, email: s?.email ?? null }));
+    else if (q.startsWith("error:")) setError(`Google sign-in failed: ${decodeURIComponent(q.slice(6))}`);
+  }, []);
 
   const router = useRouter();
   const logout = useCallback(async () => {
@@ -1284,56 +1458,8 @@ export default function Home() {
   // Text direction follows the typed script: Urdu/Arabic -> RTL, English -> LTR.
   const inputDir = /[\u0590-\u08FF]/.test(text) ? "rtl" : "ltr";
 
-  // Chat-history list shown when the right chat panel is collapsed.
-  const renderThreads = (afterPick?: (id: string) => void) => (
-    <div className="flex flex-col gap-1.5">
-      {threads.map((t) => (
-        <div
-          key={t.id}
-          className={`thread-item p-2.5 ${t.id === activeThreadId ? "thread-item--active" : ""}`}
-          onClick={() => { switchThread(t.id); afterPick?.(t.id); }}
-        >
-          {renamingId === t.id ? (
-            <form
-              onClick={(e) => e.stopPropagation()}
-              onSubmit={(e) => { e.preventDefault(); renameThread(t.id, renameVal); }}
-              className="flex gap-1"
-            >
-              <input
-                autoFocus
-                value={renameVal}
-                onChange={(e) => setRenameVal(e.target.value)}
-                className="flex-1 min-w-0 rounded px-2 py-1 bg-black/40 outline-none border border-[var(--neon-cyan)]/50 text-xs"
-              />
-              <button type="submit" className="text-xs text-[var(--neon-cyan)]">✓</button>
-            </form>
-          ) : (
-            <div className="flex items-center justify-between gap-1">
-              <span className="thread-title flex-1 min-w-0 text-sm truncate" dir="auto">{t.title}</span>
-              <div className="flex gap-1 opacity-60 hover:opacity-100">
-                <button
-                  onClick={(e) => { e.stopPropagation(); setRenamingId(t.id); setRenameVal(t.title); }}
-                  className="text-xs px-1" aria-label="Rename"
-                >✎</button>
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (window.confirm(`Delete chat "${t.title}"?`)) deleteThread(t.id);
-                  }}
-                  className="text-xs px-1 text-red-400" aria-label="Delete"
-                >✕</button>
-              </div>
-            </div>
-          )}
-        </div>
-      ))}
-    </div>
-  );
-
   return (
     <main className="app-shell">
-      <audio ref={audioRef} preload="auto" />
-
       {/* Top bar */}
       <header className="app-header">
         <div className="flex items-center gap-2 shrink-0">
@@ -1369,17 +1495,7 @@ export default function Home() {
           >
             ☰ Tasks
           </button>
-          <span className="header-urdu-pill px-3 py-1 rounded-full bg-[var(--neon-purple)] text-white text-sm">Urdu</span>
-          {/* Temporary face test: cycles blink -> half mouth -> open mouth -> off */}
-          <button
-            onClick={() =>
-              setTestFace((f) => (f === null ? "blink" : f === "blink" ? "half" : f === "half" ? "open" : null))
-            }
-            className="px-3 py-1.5 rounded-full border border-[var(--neon-purple)]/50 text-[var(--neon-purple)] text-xs font-medium hover:bg-[var(--neon-purple)]/15 transition-colors"
-            title="Temporary: test blink / half mouth / open mouth"
-          >
-            Test face{testFace ? `: ${testFace}` : ""}
-          </button>
+          <LazyEffectsToggle />
           <button
             onClick={logout}
             className="px-3 py-1.5 rounded-full border border-[var(--neon-cyan)]/50 text-[var(--neon-cyan)] text-xs font-medium hover:bg-[var(--neon-cyan)]/15 transition-colors"
@@ -1404,41 +1520,49 @@ export default function Home() {
           />
 
           {/* AI Tools + Shortcuts (lazy-loaded side widget) */}
-          <ToolsPanel onPick={setPendingPrompt} />
+          <ToolsPanel
+            onPick={setPendingPrompt}
+            lang={lang}
+            googleStatus={googleStatus}
+            onGoogleChanged={(connected) => setGoogleStatus((s) => ({ connected, email: connected ? s?.email ?? null : null }))}
+          />
         </aside>
 
         {/* ===== CENTER COLUMN: hero Basanti + status / mic / waveform dock ===== */}
-        <section className="col-center flex flex-col gap-3 min-h-0">
+        <section
+          className="col-center flex flex-col gap-3 min-h-0"
+          data-speaking={speaking ? "1" : "0"}
+          data-listening={listening ? "1" : "0"}
+          style={{ ["--amp" as string]: speaking ? Math.max(0, Math.min(1, amplitude)) : 0 } as CSSProperties}
+        >
           <div className="avatar-stage-wrap flex-1 min-h-0">
-            <TechOverlay className="tech-overlay tech-overlay--avatar tech-overlay--dash" />
-            <BasantiAvatar state={avatarState} size={260} amplitude={amplitude} priority faceOverride={testFace} />
+            <LazyTechOverlay className="tech-overlay tech-overlay--avatar tech-overlay--dash" />
+            <BasantiAvatar state={avatarState} size={260} amplitude={amplitude} priority />
           </div>
 
           <div className="hero-dock glass glass-glow shrink-0">
             <div className={`avatar-status avatar-status--${avatarState}`}>
-              {listening
-                ? waiting
-                  ? "Waiting…"
-                  : "Listening…"
+              {speaking
+                ? "Speaking…"
                 : thinking
                   ? "Thinking…"
-                  : speaking
-                    ? "Speaking…"
+                  : listening
+                    ? "Listening…"
                     : "Ready"}
             </div>
-            {listening && liveTranscript && (
-              <div className="hero-transcript" dir="auto">
+            {liveTranscript && (
+              <div className="hero-transcript" dir="auto" aria-live="polite">
                 {liveTranscript}
               </div>
             )}
             <div className="hero-dock-controls">
               {/* Mic */}
               <button
-                onClick={listening ? stopListening : startListening}
+                onClick={handleMicClick}
                 className={`mic-btn shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-lg transition-transform active:scale-95 ${
                   listening ? "mic-btn--live" : ""
                 }`}
-                aria-label={listening ? "Stop" : "Speak"}
+                aria-label={listening ? "Stop listening" : "Speak"}
               >
                 {listening ? (
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
@@ -1448,7 +1572,7 @@ export default function Home() {
               </button>
 
               {/* Waveform */}
-              <div className={`composer-wave flex items-end gap-1 h-8 ${listening || waiting || speaking ? "wf-active" : ""}`}>
+              <div className={`composer-wave flex items-end gap-1 h-8 ${listening || speaking ? "wf-active" : ""}`}>
                 {Array.from({ length: 16 }).map((_, i) => (
                   <span
                     key={i}
@@ -1491,7 +1615,13 @@ export default function Home() {
                 </div>
               </div>
               <div className="chat-scroll flex-1 min-h-0 overflow-y-auto p-2.5">
-                {renderThreads(() => setChatCollapsed(false))}
+                <ChatHistory
+                  threads={threads}
+                  activeThreadId={activeThreadId}
+                  onSelect={(id) => { switchThread(id); setChatCollapsed(false); }}
+                  onRename={renameThread}
+                  onDelete={deleteThread}
+                />
               </div>
             </div>
           ) : (
@@ -1541,6 +1671,23 @@ export default function Home() {
                 </div>
                 );
               })}
+              {confirmCards.map((c) => (
+                <div key={c.actionId} className="confirm-card" role="alertdialog" aria-label={`Confirm: ${c.title}`}>
+                  <div className="confirm-card-title">
+                    <span aria-hidden="true">⚠</span> Confirm {c.op.startsWith("send") ? "sending" : c.op.startsWith("delete") ? "deleting" : "changing"}
+                  </div>
+                  <div className="confirm-card-body">{c.title}</div>
+                  <div className="confirm-card-detail">{c.detail}</div>
+                  <div className="confirm-card-actions">
+                    <button type="button" className="confirm-btn confirm-btn--approve" onClick={() => resolveConfirm(c.actionId, true)}>
+                      Approve
+                    </button>
+                    <button type="button" className="confirm-btn confirm-btn--cancel" onClick={() => resolveConfirm(c.actionId, false)}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ))}
               {thinking && turns.every((t) => !t.streaming) && (
                 <div className="msg-bubble self-start bg-white/5 border border-[var(--neon-cyan)]/25 px-3 py-2 rounded-xl rounded-bl-sm">
                   <span className="inline-flex gap-1">
@@ -1563,14 +1710,11 @@ export default function Home() {
               className="chat-composer shrink-0 flex items-center gap-2 px-2.5 py-2 min-w-0"
               onSubmit={(e) => {
                 e.preventDefault();
-                // If listening, end the turn manually and send the complete
-                // spoken transcript (finishListening handles the send).
-                // Otherwise send whatever is typed in the box.
-                if (listeningActiveRef.current) {
-                  finishListening("manual");
-                } else {
-                  void send(text);
-                }
+                // Stop recording and send its transcript, or send typed text
+                // when no mic turn is recording. Typed messages are text-mode:
+                // streamed text only, never spoken.
+                if (text.trim()) void send(text, { source: "text" });
+                else if (listeningActiveRef.current) stopListening();
               }}
             >
               <input
