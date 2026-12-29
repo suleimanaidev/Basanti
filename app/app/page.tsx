@@ -74,7 +74,7 @@ import {
   type SchedulerCallbacks, type TaskApiResult,
 } from "@/lib/scheduler";
 
-type SendOpts = { source?: "voice" | "text" | "greeting" };
+type SendOpts = { source?: "voice" | "text" | "greeting" | "silence" };
 
 type Turn = {
   who: "you" | "basanti";
@@ -220,7 +220,6 @@ export default function Home() {
   const activeThreadIdRef = useRef<string | null>(null);
   const schedulerRunningRef = useRef(false);
   const schedulerReadyRef = useRef(false);
-  const greetedRef = useRef(false);
   const sendRef = useRef<(raw: string, opts?: SendOpts) => void>(() => {});
   const chatAbortRef = useRef<AbortController | null>(null);
   const greetingTimeoutRef = useRef<number | null>(null);
@@ -229,6 +228,14 @@ export default function Home() {
   const assistantReplyRef = useRef<{ id: string; threadId: string | null; text: string; provider?: string; model?: string } | null>(null);
   const captionTextRef = useRef("");
   const captionChunkRef = useRef<{ id: string; text: string; base: string; visibleWords: number } | null>(null);
+
+  // ---- Silence check-in timer ----
+  // After Basanti's audio ends (and no task is running), wait 12s of silence.
+  // If the user hasn't spoken, inject a [SILENCE_CHECK] follow-up that she
+  // speaks aloud. Max 2 consecutive follow-ups, then stay quiet until the user
+  // speaks. The injected message is hidden from chat + saved history.
+  const silenceTimerRef = useRef<number | null>(null);
+  const silenceFollowupsRef = useRef(0);
 
   // Active speech/listening/thinking always win over the transient done/error
   // pulse — otherwise the "done" flash after a reply hides the speaking state
@@ -251,6 +258,16 @@ export default function Home() {
   }, []);
 
   // Barge-in: stop Basanti's audio immediately and clear the voice queue.
+  // ---- Silence check-in timer ----
+  // 12s after Basanti's audio ends (with no task running and no user activity),
+  // inject a hidden [SILENCE_CHECK] message so she follows up on the current
+  // topic. Max 2 consecutive follow-ups, then quiet until the user speaks.
+  const SILENCE_DELAY_MS = 12_000;
+  const MAX_SILENCE_FOLLOWUPS = 2;
+  const cancelSilenceTimerRef = useRef<() => void>(() => {});
+  const resetSilenceFollowupsRef = useRef<() => void>(() => {});
+  const startSilenceTimerRef = useRef<() => void>(() => {});
+
   // Called when the user starts speaking, clicks the mic, or types while she speaks.
   const bargeIn = useCallback(() => {
     const q = speakQueueRef.current;
@@ -261,6 +278,8 @@ export default function Home() {
       window.clearTimeout(greetingTimeoutRef.current);
       greetingTimeoutRef.current = null;
     }
+    cancelSilenceTimerRef.current();
+    resetSilenceFollowupsRef.current();
     setSpeaking(false);
     setThinking(false);
   }, []);
@@ -390,6 +409,41 @@ export default function Home() {
     // Mirror into the live turns view if this is the active thread.
     setTurns((cur) => [...cur, { who, text }]);
   }, [commitThreads]);
+
+  // ---- Silence check-in timer functions ----
+  const cancelSilenceTimer = useCallback(() => {
+    if (silenceTimerRef.current !== null) {
+      window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+  }, []);
+
+  const resetSilenceFollowups = useCallback(() => {
+    silenceFollowupsRef.current = 0;
+  }, []);
+
+  const startSilenceTimer = useCallback(() => {
+    cancelSilenceTimer();
+    silenceTimerRef.current = window.setTimeout(() => {
+      silenceTimerRef.current = null;
+      // Don't fire if the user is actively speaking, listening, or thinking,
+      // or if a scheduled task is running.
+      if (listeningActiveRef.current || speakingRef.current || thinkingRef.current) return;
+      if (schedulerRunningRef.current) return;
+      if (chatAbortRef.current) return;
+      if (silenceFollowupsRef.current >= MAX_SILENCE_FOLLOWUPS) return;
+      silenceFollowupsRef.current += 1;
+      console.log("[silence] check-in fired");
+      void sendRef.current(
+        "[SILENCE_CHECK] The user is quiet. In one short sentence, follow up on our latest topic or pending task with a specific next step or question. Don't repeat an earlier check-in and don't perform any action.",
+        { source: "silence" }
+      );
+    }, SILENCE_DELAY_MS);
+  }, [cancelSilenceTimer]);
+
+  cancelSilenceTimerRef.current = cancelSilenceTimer;
+  resetSilenceFollowupsRef.current = resetSilenceFollowups;
+  startSilenceTimerRef.current = startSilenceTimer;
 
   const finalizeAssistantReply = useCallback((replyId: string, interrupted: boolean) => {
     const pending = assistantReplyRef.current;
@@ -889,6 +943,8 @@ export default function Home() {
           if (rafId) cancelAnimationFrame(rafId);
           rafId = 0;
           setAmplitude(0);
+          // After Basanti finishes speaking, start the silence check-in countdown.
+          startSilenceTimerRef.current();
         },
         onFirstTtsChunk: (ms) => {
           const t = turnTimingRef.current;
@@ -952,23 +1008,8 @@ export default function Home() {
       rafId = requestAnimationFrame(tickAmplitude);
     }
 
-    // The zero-delay task survives React StrictMode's effect probe, but mic
-    // clicks cancel it synchronously so Basanti never talks over the user.
-    if (unlocked && !greetedRef.current) {
-      let alreadyGreeted = false;
-      try { alreadyGreeted = sessionStorage.getItem("basanti-greeted") === "1"; } catch { /* ignore */ }
-      if (!alreadyGreeted) {
-        const h = new Date().getHours();
-        const tod = h < 12 ? "subah" : h < 18 ? "dopehar" : "shaam";
-        greetingTimeoutRef.current = window.setTimeout(() => {
-          greetingTimeoutRef.current = null;
-          if (listeningActiveRef.current) return;
-          greetedRef.current = true;
-          try { sessionStorage.setItem("basanti-greeted", "1"); } catch { /* ignore */ }
-          void sendRef.current(`Assalam o alaikum, ${tod} ki greeting do`);
-        }, 0);
-      }
-    }
+    // No fixed greeting on load — Basanti waits for the user to speak first,
+    // then the silence check-in engages her proactively if they go quiet.
 
     return () => {
       if (greetingTimeoutRef.current !== null) window.clearTimeout(greetingTimeoutRef.current);
@@ -994,10 +1035,15 @@ export default function Home() {
     async (raw: string, opts?: SendOpts) => {
       const source = opts?.source ?? "greeting";
       const speakThisReply = source !== "text";
+      const isSilenceCheck = source === "silence";
       const userText = raw.trim();
       if (!userText) return;
       setError(null);
       setLastTiming(null);
+      // A new turn (real user input) cancels any pending silence check-in
+      // and resets the consecutive follow-up counter.
+      cancelSilenceTimerRef.current();
+      if (!isSilenceCheck) resetSilenceFollowupsRef.current();
       chatAbortRef.current?.abort();
       const requestController = new AbortController();
       chatAbortRef.current = requestController;
@@ -1008,8 +1054,9 @@ export default function Home() {
       const history = pushHistory();
       const ctx = buildContext();
       // Persist the user message to the active thread (auto-titles it).
+      // Silence check-in messages are hidden from saved history.
       const aid = activeThreadIdRef.current;
-      if (aid) {
+      if (aid && !isSilenceCheck) {
         const now = Date.now();
         const next = threadsRef.current.map((t) =>
           t.id === aid
@@ -1019,7 +1066,8 @@ export default function Home() {
         );
         commitThreads(next);
       }
-      setTurns((t) => [...t, { who: "you", text: userText }]);
+      // Silence check-in messages are hidden from the chat panel too.
+      if (!isSilenceCheck) setTurns((t) => [...t, { who: "you", text: userText }]);
       setText("");
       setThinking(true);
       turnStartRef.current = performance.now();
@@ -1029,7 +1077,7 @@ export default function Home() {
       const replyId = nextReplyId();
       const q = speakQueueRef.current;
       if (q && speakThisReply) q.start(replyId, speechEndAt);
-      assistantReplyRef.current = { id: replyId, threadId: aid, text: "" };
+      assistantReplyRef.current = { id: replyId, threadId: isSilenceCheck ? null : aid, text: "" };
       captionTextRef.current = "";
       captionChunkRef.current = null;
       setTurns((t) => [...t, { who: "basanti", text: "", streaming: true, replyId }]);
@@ -1422,6 +1470,8 @@ export default function Home() {
     return () => {
       if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
+      if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
       streamRef.current?.stop();
       streamRef.current = null;
     };
