@@ -143,8 +143,7 @@ export default function LandingPage() {
 
         <div className="landing-hero-text">
           <span className="landing-eyebrow">◉ Real-time voice assistant</span>
-          <h1 className="landing-title">Meet Basanti —<br />Your Personal<br />Voice Assistant</h1>
-          <p className="landing-title-ur" dir="rtl">بولو۔ بسنتی سنے گی۔ کام کرے گی۔</p>
+          <h1 className="landing-title">Meet Basanti —<br />Your Personal Voice Assistant</h1>
           <p className="landing-lead">
             Basanti is an Urdu + English voice assistant who manages your to-do list and
             performs scheduled tasks herself at the exact time you set. Just speak —

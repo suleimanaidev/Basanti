@@ -1447,16 +1447,18 @@ html, body { height: 100%; overflow: auto; }
   backdrop-filter: blur(6px);
 }
 .landing-title {
-  font-size: clamp(2.2rem, 4.6vw, 3.6rem);
-  font-weight: 800;
-  line-height: 1.08;
+  font-family: var(--font-geist-mono), ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: clamp(1.15rem, 2.5vw, 2.1rem);
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1.15;
   margin: 0;
   background: linear-gradient(110deg, #fff 20%, var(--neon-cyan) 70%, var(--neon-purple));
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
   text-shadow: 0 0 60px rgba(124, 92, 255, 0.25);
-  max-width: 560px;
+  max-width: 620px;
 }
 .landing-title-ur {
   font-size: clamp(1.15rem, 2.2vw, 1.55rem);
