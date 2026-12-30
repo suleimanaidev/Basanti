@@ -16,6 +16,7 @@ export class DgWebSocket {
 
   onopen?: () => void;
   onmessage?: (data: string) => void;
+  onbinary?: (data: Buffer) => void;
   onerror?: (err: Error) => void;
   onclose?: () => void;
 
@@ -34,23 +35,29 @@ export class DgWebSocket {
     return DgWebSocket.CONNECTING;
   }
 
-  connect(urlStr: string, apiKey: string) {
+  connect(urlStr: string, apiKey: string, customHeaders?: Record<string, string>) {
     const u = new URL(urlStr);
     const isTls = u.protocol === "wss:";
     const wsKey = crypto.randomBytes(16).toString("base64");
     const mod = isTls ? https : http;
+    const headers: Record<string, string> = {
+      Connection: "Upgrade",
+      Upgrade: "websocket",
+      "Sec-WebSocket-Version": "13",
+      "Sec-WebSocket-Key": wsKey,
+      ...(customHeaders || {}),
+    };
+    // Browser-style protocol auth is used for STT; the Voice Agent expects an
+    // Authorization header, so callers passing customHeaders skip the protocol.
+    if (!customHeaders || !Object.keys(customHeaders).length) {
+      headers["Sec-WebSocket-Protocol"] = `token, ${apiKey}`;
+    }
     const req = mod.request({
       host: u.hostname,
       port: u.port || (isTls ? 443 : 80),
       path: `${u.pathname}${u.search}`,
       method: "GET",
-      headers: {
-        Connection: "Upgrade",
-        Upgrade: "websocket",
-        "Sec-WebSocket-Version": "13",
-        "Sec-WebSocket-Key": wsKey,
-        "Sec-WebSocket-Protocol": `token, ${apiKey}`,
-      },
+      headers,
     });
     this.req = req;
 
@@ -231,6 +238,7 @@ export class DgWebSocket {
     if (opcode === 0x1 || opcode === 0x2) {
       if (fin) {
         if (opcode === 0x1) this.onmessage?.(payload.toString("utf8"));
+        else this.onbinary?.(Buffer.from(payload));
         return;
       }
       this.fragOpcode = opcode;
@@ -246,6 +254,7 @@ export class DgWebSocket {
       this.fragOpcode = 0;
       this.fragChunks = [];
       if (op === 0x1) this.onmessage?.(full.toString("utf8"));
+      else this.onbinary?.(full);
     }
   }
 }

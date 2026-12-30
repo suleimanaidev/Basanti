@@ -15,3 +15,7 @@ export function getGroqApiKey(): string | undefined {
 export function getDeepgramApiKey(): string | undefined {
   return (process.env.DEEPGRAM_API_KEY || process.env.deepgram_api_key)?.trim() || undefined;
 }
+
+export function getTavilyApiKey(): string | undefined {
+  return (process.env.TAVILY_API_KEY || process.env.tavily_api_key)?.trim() || undefined;
+}

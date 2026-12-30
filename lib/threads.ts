@@ -1,6 +1,20 @@
 "use client";
 
-export type Msg = { who: "you" | "basanti"; text: string; at?: number; provider?: string; model?: string };
+export type Msg = {
+  who: "you" | "basanti";
+  text: string;
+  at?: number;
+  provider?: string;
+  model?: string;
+  // Rich result card (full content shown in chat, never spoken).
+  resultId?: string;
+  resultKind?: string;
+  resultTitle?: string;
+  resultContent?: string;
+  resultSummary?: string;
+  resultSources?: { title: string; url: string }[];
+  pdfUrl?: string;
+};
 
 export type Thread = {
   id: string;

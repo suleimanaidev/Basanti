@@ -14,16 +14,16 @@ import {
 import BasantiAvatar from "../components/BasantiAvatar";
 
 export const metadata: Metadata = {
-  title: "Basanti — Bilingual Voice Assistant (Urdu & English)",
+  title: "Basanti — Voice Assistant",
   description:
-    "Basanti is an Urdu + English voice assistant who manages your to-do list and performs scheduled tasks herself at the exact time you set. Talk naturally — she listens, understands, and replies by voice.",
+    "Basanti is a real-time voice assistant who manages your to-do list, weather, Calendar, Gmail, Drive and YouTube, and performs scheduled tasks at the exact time you set. Press Play and talk naturally — she listens, understands, and replies by voice.",
 };
 
 const FLOAT_CARDS = [
   {
     icon: "◉",
-    title: "Urdu Voice (Aoede)",
-    body: "Basanti speaks back in natural Urdu with the Aoede voice, and switches to English when you do.",
+    title: "Live Voice Call",
+    body: "Press Play once and talk like a phone call. She listens continuously, replies instantly, and you can interrupt her any time.",
   },
   {
     icon: "◷",
@@ -51,12 +51,12 @@ const FEATURES = [
   {
     ic: "◉",
     title: "Natural Voice Conversation",
-    body: "Speak in Urdu or English. Basanti listens continuously, waits for a pause, and replies by voice — no clunky push-to-talk.",
+    body: "Speak in English or switch listening to Urdu. Press Play once and talk — no clunky push-to-talk, and you can interrupt her mid-sentence.",
   },
   {
     ic: "✦",
-    title: "Truly Bilingual",
-    body: "Switch between Urdu and English mid-sentence. Basanti understands both and responds in the language you used.",
+    title: "Hands-Free & Full Duplex",
+    body: "Basanti keeps listening after every reply. If you go quiet, she follows up on the current topic once or twice.",
   },
   {
     ic: "☑",
@@ -81,15 +81,15 @@ const FEATURES = [
 ];
 
 const STEPS = [
-  { title: "Talk to Basanti", body: "Click the mic and speak a sentence in Urdu or English. Basanti hears your full sentence before she replies." },
-  { title: "Schedule a task", body: "Say something like \"kal shaam 6 baje weather batao.\" Basanti stores it with the exact Asia/Karachi time." },
+  { title: "Press Play and talk", body: "Press Play once to start the call, allow the mic, and just speak. She hears you finish and replies by voice." },
+  { title: "Schedule a task", body: "Say something like \"remind me tomorrow at 6 pm to check the weather.\" Basanti stores it with the exact Asia/Karachi time." },
   { title: "She performs & reports", body: "At the scheduled time Basanti runs the task herself, speaks the result aloud, and marks it done." },
 ];
 
 const FAQ = [
   {
     q: "Which languages does Basanti understand?",
-    a: "Urdu and English. You can mix both in the same conversation and Basanti will reply in the language you spoke.",
+    a: "She speaks English and can listen in English or Urdu (use the EN / اردو toggle next to the Play button).",
   },
   {
     q: "Do I need an account?",
@@ -101,7 +101,7 @@ const FAQ = [
   },
   {
     q: "Does the mic keep listening after I speak?",
-    a: "Yes. Listening continues until you tap the mic to stop, so you can hold a back-and-forth conversation.",
+    a: "Yes. Once you press Play the call stays live until you press Stop, so you can have a back-and-forth conversation and interrupt her at any time.",
   },
 ];
 
@@ -132,7 +132,7 @@ export default function LandingPage() {
         <LazyHeroBackground className="landing-hero-bg" />
 
         <div className="landing-hero-text">
-          <span className="landing-eyebrow">◉ Voice assistant · Urdu + English</span>
+          <span className="landing-eyebrow">◉ Real-time voice assistant</span>
           <h1 className="landing-title">Bolo. Basanti Sunegi.<br />Kaam Karegi.</h1>
           <p className="landing-title-ur" dir="rtl">بولو۔ بسنتی سنے گی۔ کام کرے گی۔</p>
           <p className="landing-lead">

@@ -6,8 +6,10 @@ import dynamic from "next/dynamic";
 import BasantiAvatar, { type AvatarState } from "@/components/BasantiAvatar";
 import { LazyEffectsToggle, LazyTechOverlay } from "@/components/lazy";
 import { SpeakQueue } from "@/lib/speak-queue";
-import { takeSpeechChunk } from "@/lib/speech-chunks";
-import { DeepgramStreamSession } from "@/lib/deepgram-stream";
+import { AgentClient, type AgentContextItem, type AgentFunctionCall } from "@/lib/agent-client";
+import { buildCapabilitiesMarkdown } from "@/lib/agent-config";
+import { checkSearchQuery, logSearchGate } from "@/lib/search-gate";
+import ResultCard from "@/components/ResultCard";
 
 import type { Lang } from "@/lib/lang";
 import { fetchWeather, type Weather } from "@/lib/weather";
@@ -67,28 +69,33 @@ function afterMainScreen(cb: () => void): () => void {
 import {
   loadThreads, saveThreads, newThread, titleFromFirst,
   loadActiveThreadId, saveActiveThreadId,
-  type Thread, type Msg,
+  type Thread,
 } from "@/lib/threads";
 import {
   karachiISO, runScheduledTask, overdueTasks, markMissedOnLoad,
   type SchedulerCallbacks, type TaskApiResult,
 } from "@/lib/scheduler";
 
-type SendOpts = { source?: "voice" | "text" | "greeting" | "silence" };
+type ResultSource = { title: string; url: string };
 
 type Turn = {
   who: "you" | "basanti";
   text: string;
   streaming?: boolean;
   replyId?: string;
-  interrupted?: boolean;
   provider?: string;
   model?: string;
   fallback?: boolean;
-  confirm?: ConfirmInfo;
+  resultId?: string;
+  resultKind?: string;
+  resultTitle?: string;
+  resultContent?: string;
+  resultSummary?: string;
+  resultSources?: ResultSource[];
+  pdfUrl?: string;
 };
 
-// A write-action waiting for the user's Approve/Cancel (Google send/edit/delete).
+// A write-action waiting for the user's Approve/Cancel (Google send/edit/delete or task edit/delete).
 type ConfirmInfo = {
   actionId: string;
   op: string;
@@ -96,16 +103,7 @@ type ConfirmInfo = {
   detail: string;
 };
 
-type TimingLog = {
-  sttMs?: number;
-  geminiTtftMs?: number;
-  geminiTotalMs?: number;
-  ttsMs?: number[];
-  firstAudioMs?: number;
-  speakTotalMs?: number;
-};
-
-type ToolCall = { name: string; args: Record<string, unknown>; id?: string; thoughtSignature?: string; provider?: "groq" };
+type ToolCall = { name: string; args: Record<string, unknown>; id?: string; thoughtSignature?: string };
 
 type ScreenContext = {
   lang: Lang;
@@ -119,23 +117,77 @@ type ScreenContext = {
   }[];
 };
 
-// Split a reply into its Urdu (spoken) part and Roman Urdu (display) part.
-// The model emits "[roman] ..." on a separate line after the Urdu line.
-function splitRoman(text: string): { urdu: string; roman: string } {
-  const idx = text.indexOf("[roman]");
-  if (idx === -1) return { urdu: text, roman: "" };
-  const urdu = text.slice(0, idx).trim();
-  const roman = text.slice(idx + "[roman]".length).replace(/^\s+/, "").trim();
-  return { urdu, roman };
+type AgentStatus = "idle" | "connecting" | "ready" | "reconnecting" | "stopped" | "error";
+
+const SILENCE_CHECK_MESSAGE = "[SILENCE_CHECK] follow up on the current topic, take no action";
+
+// First two words of a line, lowercased — used to avoid repeating an opening
+// phrase across the last 10 replies (matches /api/ack's openingKey).
+function openingKey(line: string): string {
+  return line
+    .toLowerCase()
+    .replace(/[^a-z0-9\s']/g, " ")
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .join(" ");
 }
 
-// Join two transcript fragments without doubling or dropping spaces.
-function joinTranscript(a: string, b: string): string {
-  const left = a.trim();
-  const right = b.trim();
-  if (!left) return right;
-  if (!right) return left;
-  return `${left} ${right}`;
+// Short human description of a running tool call, passed to /api/ack so the
+// waiting line fits the actual task.
+function describeCall(name: string, args: Record<string, unknown>): string {
+  switch (name) {
+    case "google_list_emails":
+    case "google_read_email":
+      return "checking the inbox";
+    case "google_send_email":
+      return "preparing the email to send";
+    case "google_list_events":
+    case "google_create_event":
+    case "google_edit_event":
+    case "google_delete_event":
+      return "checking the calendar";
+    case "google_list_files":
+    case "google_drive_folder":
+      return "looking through Google Drive files";
+    case "web_search":
+      return "researching this online";
+    case "make_pdf":
+      return "putting that into a PDF";
+    case "list_tasks":
+    case "count_tasks":
+      return "checking the task list";
+    case "add_task":
+    case "edit_task":
+    case "complete_task":
+    case "delete_task":
+      return "updating the task list";
+    case "search_youtube":
+      return "searching YouTube";
+    case "change_city":
+    case "refresh_weather":
+      return "checking the weather";
+    case "get_result_part":
+      return "looking up that part of the saved answer";
+    case "show_capabilities":
+      return "putting the abilities list together";
+    default: {
+      const q = typeof args.query === "string" && args.query.trim() ? ` for "${args.query.trim().slice(0, 60)}"` : "";
+      return `working on ${name.replace(/_/g, " ")}${q}`;
+    }
+  }
+}
+
+// Compact FunctionCallResponse for long-content tools: the full result stays
+// in the chat panel and is never sent to the LLM / TTS.
+function compactResult(summary: string, resultId: string, extra: Record<string, unknown> = {}) {
+  return {
+    status: "ok",
+    summary,
+    message: "Full details are shown in chat.",
+    resultId,
+    ...extra,
+  };
 }
 
 export default function Home() {
@@ -143,30 +195,28 @@ export default function Home() {
   // authenticated. unlocked stays true so existing effects that gate on it
   // continue to fire.
   const [unlocked] = useState(true);
-  // Basanti speaks English only.
   const lang: Lang = "en-US";
   const [listening, setListening] = useState(false);
   const [thinking, setThinking] = useState(false);
   const [speaking, setSpeaking] = useState(false);
-  // Live streaming transcript of the user's current speech.
-  const [liveTranscript, setLiveTranscript] = useState("");
+  const [callActive, setCallActive] = useState(false);
+  const [agentStatus, setAgentStatus] = useState<AgentStatus>("idle");
+  const [urdu, setUrdu] = useState(false);
   // Transient avatar highlight: "done" after a task completes, "error" on failure.
-  // Falls back to idle/speaking automatically after a short timeout.
   const [avatarPulse, setAvatarPulse] = useState<"done" | "error" | null>(null);
   // Live audio amplitude (0..1) driving Basanti's mouth while speaking.
   const [amplitude, setAmplitude] = useState(0);
-  const rafAmplitudeRef = useRef<number>(0);
-  // Throttle amplitude state updates so lip-sync does not re-render the whole
-  // dashboard on every animation frame while audio is playing.
+  const pulseTimerRef = useRef<number>(0);
   const lastAmpRef = useRef(0);
   const lastAmpAtRef = useRef(0);
   const [text, setText] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
+  const [pdfBusyId, setPdfBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [lastTiming, setLastTiming] = useState<TimingLog | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   // Google connection state for the sidebar widget + tool gating.
   const [googleStatus, setGoogleStatus] = useState<{ connected: boolean; email: string | null } | null>(null);
+  const googleStatusRef = useRef<{ connected: boolean; email: string | null } | null>(null);
   // Pending write-action confirmation (Approve/Cancel card in the chat).
   const [confirmCards, setConfirmCards] = useState<ConfirmInfo[]>([]);
 
@@ -187,59 +237,52 @@ export default function Home() {
   // Collapse the right chat panel into a slim rail (desktop).
   const [chatCollapsed, setChatCollapsed] = useState(false);
 
-  const streamRef = useRef<DeepgramStreamSession | null>(null);
+  const agentRef = useRef<AgentClient | null>(null);
+  const callActiveRef = useRef(false);
+  const urduRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const speakQueueRef = useRef<SpeakQueue | null>(null);
-  const sttStartRef = useRef<number>(0);
   const speakingRef = useRef(false);
   const thinkingRef = useRef(false);
+  const turnsRef = useRef<Turn[]>([]);
+  const latestResultIdRef = useRef<string>("");
+  const typedReplyIdRef = useRef(0);
 
   // Pending confirmation resolvers, keyed by actionId.
   const confirmResolversRef = useRef<Map<string, (approved: boolean) => void>>(new Map());
+  const confirmCardsRef = useRef<ConfirmInfo[]>([]);
 
-  // ---- Streaming voice input refs ----
-  // True while continuous listening mode is on (stays on across turns).
-  const listeningActiveRef = useRef<boolean>(false);
-  // Transcript accumulators: finalized segments + current interim segment.
-  const committedRef = useRef<string>("");
-  const interimRef = useRef<string>("");
-  // Ignore late Deepgram finals after a turn ended until new speech starts.
-  const awaitingSpeechRef = useRef<boolean>(true);
-  const silenceStartAtRef = useRef<number>(0);
-  const restartTimerRef = useRef<number | null>(null);
-  const tokenRef = useRef<{ token: string; expiresAt: number } | null>(null);
-  const turnStartRef = useRef<number>(0);
-  const inflightTimingRef = useRef<{ sttMs?: number; geminiTtftMs?: number; geminiTotalMs?: number }>({});
-  const announcedTimesRef = useRef<Set<string>>(new Set());
-  // Unique ID per reply turn, so duplicate fetchSentence calls are ignored.
-  const replyIdRef = useRef<number>(0);
-  // Refs mirror state so executeTool reads fresh values without stale closures.
+  // Refs mirror state so tools/scheduler read fresh values without stale closures.
   const todosRef = useRef<Todo[]>([]);
   const cityRef = useRef<string>("");
   const threadsRef = useRef<Thread[]>([]);
   const activeThreadIdRef = useRef<string | null>(null);
   const schedulerRunningRef = useRef(false);
   const schedulerReadyRef = useRef(false);
-  const sendRef = useRef<(raw: string, opts?: SendOpts) => void>(() => {});
-  const chatAbortRef = useRef<AbortController | null>(null);
-  const greetingTimeoutRef = useRef<number | null>(null);
-  const pendingSpeechEndRef = useRef(0);
-  const turnTimingRef = useRef({ speechEndAt: 0, llmLogged: false, ttsLogged: false, audioLogged: false });
-  const assistantReplyRef = useRef<{ id: string; threadId: string | null; text: string; provider?: string; model?: string } | null>(null);
-  const captionTextRef = useRef("");
-  const captionChunkRef = useRef<{ id: string; text: string; base: string; visibleWords: number } | null>(null);
+
+  // Running agent function calls: id -> cancellation state + timers (2s ack, 10s progress).
+  const activeCallsRef = useRef<Map<string, { cancelled: boolean; timers: number[] }>>(new Map());
+  const activeFunctionCountRef = useRef(0);
+  // Last real user request (drives the natural waiting line) and the opening
+  // phrases of the last 10 replies (never repeat one).
+  const lastUserTextRef = useRef("");
+  const recentOpeningsRef = useRef<string[]>([]);
+  // Confirmation card ids created by each function call (so a timeout can cancel them).
+  const callConfirmsRef = useRef<Map<string, string[]>>(new Map());
 
   // ---- Silence check-in timer ----
-  // After Basanti's audio ends (and no task is running), wait 12s of silence.
-  // If the user hasn't spoken, inject a [SILENCE_CHECK] follow-up that she
-  // speaks aloud. Max 2 consecutive follow-ups, then stay quiet until the user
-  // speaks. The injected message is hidden from chat + saved history.
+  // 12s after Basanti's audio ends with no task running, inject a hidden
+  // [SILENCE_CHECK] message. Follow up at most once per quiet stretch.
   const silenceTimerRef = useRef<number | null>(null);
   const silenceFollowupsRef = useRef(0);
+  // True after the user says "wait" — stay silent (no filler lines, no silence
+  // follow-up) until the user speaks again.
+  const waitingRef = useRef(false);
 
-  // Active speech/listening/thinking always win over the transient done/error
-  // pulse — otherwise the "done" flash after a reply hides the speaking state
-  // for the first 2.6s of playback and the mouth never opens.
+  useEffect(() => {
+    googleStatusRef.current = googleStatus;
+  }, [googleStatus]);
+
   const avatarState: AvatarState = speaking
     ? "speaking"
     : thinking
@@ -250,44 +293,17 @@ export default function Home() {
           ? avatarPulse
           : "idle";
 
+  const pushLog = useCallback((level: "error" | "warn" | "info", text: string) => {
+    if (level === "error") console.error(`[agent] ${text}`);
+    else if (level === "warn") console.warn(`[agent] ${text}`);
+    else console.log(`[agent] ${text}`);
+  }, []);
+
   // Show a brief "done"/"error" face, then clear it so Basanti returns to idle.
   const pulseAvatar = useCallback((kind: "done" | "error") => {
     setAvatarPulse(kind);
-    window.clearTimeout(rafAmplitudeRef.current);
-    rafAmplitudeRef.current = window.setTimeout(() => setAvatarPulse(null), kind === "done" ? 2600 : 3200);
-  }, []);
-
-  // Barge-in: stop Basanti's audio immediately and clear the voice queue.
-  // ---- Silence check-in timer ----
-  // 12s after Basanti's audio ends (with no task running and no user activity),
-  // inject a hidden [SILENCE_CHECK] message so she follows up on the current
-  // topic. Max 2 consecutive follow-ups, then quiet until the user speaks.
-  const SILENCE_DELAY_MS = 12_000;
-  const MAX_SILENCE_FOLLOWUPS = 2;
-  const cancelSilenceTimerRef = useRef<() => void>(() => {});
-  const resetSilenceFollowupsRef = useRef<() => void>(() => {});
-  const startSilenceTimerRef = useRef<() => void>(() => {});
-
-  // Called when the user starts speaking, clicks the mic, or types while she speaks.
-  const bargeIn = useCallback(() => {
-    const q = speakQueueRef.current;
-    q?.cancel();
-    chatAbortRef.current?.abort();
-    chatAbortRef.current = null;
-    if (greetingTimeoutRef.current !== null) {
-      window.clearTimeout(greetingTimeoutRef.current);
-      greetingTimeoutRef.current = null;
-    }
-    cancelSilenceTimerRef.current();
-    resetSilenceFollowupsRef.current();
-    setSpeaking(false);
-    setThinking(false);
-  }, []);
-
-  // Next unique reply ID (used to dedupe fetchSentence calls within one reply).
-  const nextReplyId = useCallback(() => {
-    replyIdRef.current += 1;
-    return `r${replyIdRef.current}`;
+    window.clearTimeout(pulseTimerRef.current);
+    pulseTimerRef.current = window.setTimeout(() => setAvatarPulse(null), kind === "done" ? 2600 : 3200);
   }, []);
 
   // ---- To-dos (read after the main screen paints) ----
@@ -325,13 +341,21 @@ export default function Home() {
   useEffect(() => { activeThreadIdRef.current = activeThreadId; }, [activeThreadId]);
   useEffect(() => { speakingRef.current = speaking; }, [speaking]);
   useEffect(() => { thinkingRef.current = thinking; }, [thinking]);
+  useEffect(() => { turnsRef.current = turns; }, [turns]);
 
   // Sync turns with the active thread's messages.
   useEffect(() => {
     if (!activeThreadId) return;
     const t = threadsRef.current.find((x) => x.id === activeThreadId);
     if (!t) return;
-    setTurns(t.messages.map((m) => ({ who: m.who, text: m.text, provider: m.provider, model: m.model })));
+    const next: Turn[] = t.messages.map((m) => ({
+      who: m.who, text: m.text, provider: m.provider, model: m.model,
+      resultId: m.resultId, resultKind: m.resultKind, resultTitle: m.resultTitle,
+      resultContent: m.resultContent, resultSummary: m.resultSummary,
+      resultSources: m.resultSources, pdfUrl: m.pdfUrl,
+    }));
+    turnsRef.current = next;
+    setTurns(next);
   }, [activeThreadId]);
 
   const commitTodos = useCallback((next: Todo[]) => {
@@ -394,83 +418,148 @@ export default function Home() {
     }
   }, [commitThreads]);
 
-  // Append a message to the active thread (used by send + scheduler).
-  const appendThreadMessage = useCallback((who: "you" | "basanti", text: string) => {
+  // Append a message to the active thread (used by voice transcript, typed chat, scheduler).
+  // `extra` carries rich result-card fields (full content stays in the chat panel).
+  const appendThreadMessage = useCallback((who: "you" | "basanti", text: string, extra?: Partial<Turn>) => {
     const id = activeThreadIdRef.current;
     if (!id) return;
     const now = Date.now();
+    const msg = { who, text, at: now, ...(extra || {}) };
     const next = threadsRef.current.map((t) =>
       t.id === id
-        ? { ...t, messages: [...t.messages, { who, text, at: now }], updatedAt: now,
+        ? { ...t, messages: [...t.messages, msg], updatedAt: now,
             title: t.messages.length === 0 && who === "you" ? titleFromFirst(text) : t.title }
         : t
     );
     commitThreads(next);
     // Mirror into the live turns view if this is the active thread.
-    setTurns((cur) => [...cur, { who, text }]);
+    setTurns((cur) => {
+      const nextTurns = [...cur, { ...msg }];
+      turnsRef.current = nextTurns;
+      return nextTurns;
+    });
   }, [commitThreads]);
 
-  // ---- Silence check-in timer functions ----
-  const cancelSilenceTimer = useCallback(() => {
-    if (silenceTimerRef.current !== null) {
-      window.clearTimeout(silenceTimerRef.current);
-      silenceTimerRef.current = null;
+  // Save a long result server-side and show it straight in the chat panel.
+  // The voice agent only ever receives the compact {status, summary, message, resultId}.
+  const presentResult = useCallback(async (input: {
+    kind: string;
+    title: string;
+    summary: string;
+    content: string;
+    sources?: ResultSource[];
+    resultId?: string;
+  }): Promise<{ resultId: string; title: string; summary: string } | null> => {
+    try {
+      let resultId = input.resultId || "";
+      if (!resultId) {
+        const res = await fetch("/api/results", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            kind: input.kind,
+            title: input.title,
+            summary: input.summary,
+            content: input.content,
+            sources: input.sources || [],
+          }),
+        });
+        const j = await res.json().catch(() => ({}));
+        if (!j?.ok || typeof j.resultId !== "string") return null;
+        resultId = j.resultId;
+      }
+      latestResultIdRef.current = resultId;
+      appendThreadMessage("basanti", "", {
+        resultId,
+        resultKind: input.kind,
+        resultTitle: input.title,
+        resultContent: input.content,
+        resultSummary: input.summary,
+        resultSources: input.sources || [],
+      });
+      return { resultId, title: input.title, summary: input.summary };
+    } catch {
+      return null;
+    }
+  }, [appendThreadMessage]);
+
+  // Natural, situation-aware one-line speech from the LLM (never a fixed
+  // script). Returns null if the LLM is unavailable or the request is empty.
+  const requestAckLine = useCallback(async (action: string, progress: boolean): Promise<string | null> => {
+    const request = lastUserTextRef.current.trim();
+    if (!request) return null;
+    try {
+      const res = await fetch("/api/ack", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          request,
+          action,
+          progress,
+          recentOpenings: recentOpeningsRef.current.slice(-10),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok || typeof data.line !== "string" || !data.line.trim()) return null;
+      return data.line.trim();
+    } catch {
+      return null;
     }
   }, []);
 
-  const resetSilenceFollowups = useCallback(() => {
-    silenceFollowupsRef.current = 0;
-  }, []);
-
-  const startSilenceTimer = useCallback(() => {
-    cancelSilenceTimer();
-    silenceTimerRef.current = window.setTimeout(() => {
-      silenceTimerRef.current = null;
-      // Don't fire if the user is actively speaking, listening, or thinking,
-      // or if a scheduled task is running.
-      if (listeningActiveRef.current || speakingRef.current || thinkingRef.current) return;
-      if (schedulerRunningRef.current) return;
-      if (chatAbortRef.current) return;
-      if (silenceFollowupsRef.current >= MAX_SILENCE_FOLLOWUPS) return;
-      silenceFollowupsRef.current += 1;
-      console.log("[silence] check-in fired");
-      void sendRef.current(
-        "[SILENCE_CHECK] The user is quiet. In one short sentence, follow up on our latest topic or pending task with a specific next step or question. Don't repeat an earlier check-in and don't perform any action.",
-        { source: "silence" }
-      );
-    }, SILENCE_DELAY_MS);
-  }, [cancelSilenceTimer]);
-
-  cancelSilenceTimerRef.current = cancelSilenceTimer;
-  resetSilenceFollowupsRef.current = resetSilenceFollowups;
-  startSilenceTimerRef.current = startSilenceTimer;
-
-  const finalizeAssistantReply = useCallback((replyId: string, interrupted: boolean) => {
-    const pending = assistantReplyRef.current;
-    if (!pending || pending.id !== replyId) return;
-    const spoken = captionTextRef.current.trim();
-    const finalText = spoken || (!interrupted ? pending.text.trim() : "");
-    if (finalText && pending.threadId) {
-      const now = Date.now();
-      commitThreads(threadsRef.current.map((thread) =>
-        thread.id === pending.threadId
-          ? { ...thread, messages: [...thread.messages, { who: "basanti" as const, text: finalText, at: now, provider: pending.provider, model: pending.model }], updatedAt: now }
-          : thread
-      ));
+  // Create a PDF from the saved answer. The server POST returns immediately
+  // (generation runs in the background); poll until ready, then show the
+  // Download PDF button on the card. No new search or LLM call.
+  const makePdfForResult = useCallback(async (resultId: string): Promise<{ ok: boolean; resultId?: string; downloadUrl?: string; error?: string }> => {
+    const rid = resultId || latestResultIdRef.current;
+    if (!rid) return { ok: false, error: "No saved answer to convert." };
+    setPdfBusyId(rid);
+    const applyReady = (downloadUrl: string) => {
+      setTurns((cur) => {
+        const next = cur.map((t) => (t.resultId === rid ? { ...t, pdfUrl: downloadUrl } : t));
+        turnsRef.current = next;
+        return next;
+      });
+      const tid = activeThreadIdRef.current;
+      if (tid) {
+        commitThreads(threadsRef.current.map((th) =>
+          th.id === tid
+            ? { ...th, messages: th.messages.map((m) => (m.resultId === rid ? { ...m, pdfUrl: downloadUrl } : m)) }
+            : th
+        ));
+      }
+    };
+    try {
+      const res = await fetch(`/api/results/${encodeURIComponent(rid)}/pdf`, { method: "POST" });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || !j?.ok) {
+        return { ok: false, error: typeof j?.error === "string" ? j.error : "PDF generation failed." };
+      }
+      if (j.status === "ready" && typeof j.downloadUrl === "string") {
+        applyReady(String(j.downloadUrl));
+        return { ok: true, resultId: rid, downloadUrl: String(j.downloadUrl) };
+      }
+      // Poll the background job until the PDF is ready (typically ~3 seconds).
+      const deadline = Date.now() + 35000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 600));
+        const sr = await fetch(`/api/results/${encodeURIComponent(rid)}/pdf?status=1`, { cache: "no-store" });
+        const sj = await sr.json().catch(() => ({}));
+        if (sj?.status === "ready" && typeof sj.downloadUrl === "string") {
+          applyReady(String(sj.downloadUrl));
+          return { ok: true, resultId: rid, downloadUrl: String(sj.downloadUrl) };
+        }
+        if (sj?.status === "error") {
+          return { ok: false, error: typeof sj.error === "string" ? sj.error : "PDF generation failed." };
+        }
+      }
+      return { ok: false, error: "PDF generation timed out." };
+    } catch (e) {
+      return { ok: false, error: String(e).slice(0, 160) };
+    } finally {
+      setPdfBusyId(null);
     }
-    setTurns((current) => {
-      const index = current.findIndex((turn) => turn.streaming && turn.replyId === replyId);
-      if (index < 0) return current;
-      if (!finalText) return current.filter((turn) => turn.replyId !== replyId);
-      const next = current.slice();
-      next[index] = { who: "basanti", text: finalText, replyId, interrupted };
-      return next;
-    });
-    assistantReplyRef.current = null;
-    captionTextRef.current = "";
-    captionChunkRef.current = null;
-    if (!interrupted && finalText) pulseAvatar("done");
-  }, [commitThreads, pulseAvatar]);
+  }, [commitThreads]);
 
   // ---- Weather ----
   const CITY_KEY = "basanti:city";
@@ -519,13 +608,28 @@ export default function Home() {
     })),
   }), [lang, city, weather, todos]);
 
+  // Conversation context sent to the relay for reconnect after a drop.
+  const buildAgentContext = useCallback((): AgentContextItem[] => {
+    return turnsRef.current
+      .filter((t) => !t.streaming && t.text.trim() && !t.text.trim().startsWith("[SILENCE_CHECK]"))
+      .slice(-20)
+      .map((t) => ({ role: t.who === "you" ? "user" : "assistant", content: t.text }));
+  }, []);
+
   // Ask the user to approve a prepared write action before it runs.
-  const askConfirm = useCallback((info: ConfirmInfo): Promise<boolean> => {
-    setConfirmCards((cards) => [...cards, info]);
+  const askConfirm = useCallback((info: ConfirmInfo, callId?: string): Promise<boolean> => {
+    confirmCardsRef.current = [...confirmCardsRef.current, info];
+    setConfirmCards(confirmCardsRef.current);
+    if (callId) {
+      const arr = callConfirmsRef.current.get(callId) ?? [];
+      arr.push(info.actionId);
+      callConfirmsRef.current.set(callId, arr);
+    }
     return new Promise<boolean>((resolve) => {
       confirmResolversRef.current.set(info.actionId, (approved) => {
         confirmResolversRef.current.delete(info.actionId);
-        setConfirmCards((cards) => cards.filter((c) => c.actionId !== info.actionId));
+        confirmCardsRef.current = confirmCardsRef.current.filter((c) => c.actionId !== info.actionId);
+        setConfirmCards(confirmCardsRef.current);
         resolve(approved);
       });
     });
@@ -536,8 +640,9 @@ export default function Home() {
   }, []);
 
   // Executes a Google tool call; write ops pass through the Approve/Cancel
-  // gate and only hit the server for real after the user approves.
-  const runGoogleTool = useCallback(async (op: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+  // gate (card click or spoken yes/no) and only hit the server for real after
+  // the user approves.
+  const runGoogleTool = useCallback(async (op: string, args: Record<string, unknown>, callId?: string): Promise<Record<string, unknown>> => {
     const prepare = await fetch("/api/google/tools", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -555,7 +660,7 @@ export default function Home() {
             : op === "delete_event"
               ? "This calendar event will be deleted."
               : "This will change your Google Calendar.",
-      });
+      }, callId);
       if (!approved) {
         await fetch("/api/google/confirm", {
           method: "POST",
@@ -591,9 +696,19 @@ export default function Home() {
       }
       case "edit_task": {
         const find = String(a.find ?? "").toLowerCase().trim();
+        if (!find) return { ok: false, error: "No task specified." };
         const newTitle = a.title !== undefined ? String(a.title).trim() : undefined;
         const newDetails = a.details !== undefined ? String(a.details).trim() : undefined;
         const time = a.time !== undefined ? (a.time ? String(a.time).trim() : null) : undefined;
+        const match = todosRef.current.find((t) => t.text.toLowerCase().includes(find) || (t.title ?? "").toLowerCase().includes(find));
+        if (!match) return { ok: false, error: "Task not found." };
+        const approved = await askConfirm({
+          actionId: `task-${call.id ?? Math.random().toString(36).slice(2)}`,
+          op: "edit_task",
+          title: `Edit task: ${match.title || match.text}`,
+          detail: newTitle ? `New title: ${newTitle}` : "This will change your to-do list.",
+        }, call.id);
+        if (!approved) return { ok: false, cancelled: true, message: "The user cancelled this action." };
         let edited = false;
         const next = todosRef.current.map((t) => {
           if (!edited && (t.text.toLowerCase().includes(find) || (t.title ?? "").toLowerCase().includes(find))) {
@@ -626,6 +741,16 @@ export default function Home() {
       }
       case "delete_task": {
         const find = String(a.find ?? "").toLowerCase().trim();
+        if (!find) return { ok: false, error: "No task specified." };
+        const match = todosRef.current.find((t) => t.text.toLowerCase().includes(find) || (t.title ?? "").toLowerCase().includes(find));
+        if (!match) return { ok: false, error: "Task not found." };
+        const approved = await askConfirm({
+          actionId: `task-${call.id ?? Math.random().toString(36).slice(2)}`,
+          op: "delete_task",
+          title: `Delete task: ${match.title || match.text}`,
+          detail: "This task will be removed from your to-do list.",
+        }, call.id);
+        if (!approved) return { ok: false, cancelled: true, message: "The user cancelled this action." };
         let deleted = false;
         const next = todosRef.current.filter((t) => {
           if (!deleted && (t.text.toLowerCase().includes(find) || (t.title ?? "").toLowerCase().includes(find))) {
@@ -642,6 +767,24 @@ export default function Home() {
         const done = todosRef.current.filter((t) => t.done || t.status === "done").length;
         const pending = todosRef.current.filter((t) => !t.done && t.status !== "done" && t.status !== "failed").length;
         return { ok: true, total, done, pending };
+      }
+      case "list_tasks": {
+        const list = todosRef.current.slice(0, 30);
+        if (list.length === 0) return { ok: true, count: 0, tasks: [] };
+        const lines = ["# Your Tasks", ""];
+        list.forEach((t, i) => {
+          const status = t.done || t.status === "done" ? "Done" : t.status ?? "pending";
+          const when = t.scheduledAt ? ` · Scheduled: ${t.scheduledAt}` : t.time ? ` · Time: ${t.time}` : "";
+          lines.push(`## ${i + 1}. ${t.title || t.text}`);
+          lines.push(`**Status:** ${status}${when}`);
+          if (t.details) lines.push(t.details);
+          if (t.result) lines.push(`**Result:** ${String(t.result).slice(0, 300)}`);
+          lines.push("");
+        });
+        const summary = `You have ${list.length} task${list.length === 1 ? "" : "s"}.`;
+        const p = await presentResult({ kind: "tasks", title: "Your Tasks", summary, content: lines.join("\n").trim() });
+        if (!p) return { ok: true, count: list.length, tasks: list.map((t) => ({ title: t.title || t.text, done: t.done || t.status === "done", status: t.status ?? "pending", scheduledAt: t.scheduledAt ?? null, time: t.time ?? null })) };
+        return compactResult(summary, p.resultId, { count: list.length });
       }
       case "change_city": {
         const c = String(a.city ?? "").trim();
@@ -684,24 +827,114 @@ export default function Home() {
           isDay: w.isDay,
         };
       }
-      case "google_list_events":
-        return runGoogleTool("list_events", a);
+      case "google_list_events": {
+        const data = await runGoogleTool("list_events", a, call.id);
+        if (!data.ok) return data;
+        const events = Array.isArray(data.events) ? (data.events as Record<string, unknown>[]) : [];
+        if (events.length === 0) return { ok: true, events: [], summary: "No upcoming events." };
+        const lines = ["# Upcoming Calendar Events", ""];
+        for (const e of events) {
+          lines.push(`## ${String(e.title ?? "(untitled)")}`);
+          lines.push(`**When:** ${String(e.start ?? "—")}${e.end ? ` – ${String(e.end)}` : ""}`);
+          if (e.location) lines.push(`**Location:** ${String(e.location)}`);
+          if (e.link) lines.push(`[Open in Calendar](${String(e.link)})`);
+          lines.push("");
+        }
+        const summary = `You have ${events.length} upcoming event${events.length === 1 ? "" : "s"}.`;
+        const p = await presentResult({ kind: "calendar", title: "Upcoming Calendar Events", summary, content: lines.join("\n").trim() });
+        if (!p) return data;
+        return compactResult(summary, p.resultId, { count: events.length });
+      }
       case "google_create_event":
-        return runGoogleTool("create_event", a);
+        return runGoogleTool("create_event", a, call.id);
       case "google_edit_event":
-        return runGoogleTool("edit_event", a);
+        return runGoogleTool("edit_event", a, call.id);
       case "google_delete_event":
-        return runGoogleTool("delete_event", a);
-      case "google_list_emails":
-        return runGoogleTool("list_emails", a);
-      case "google_read_email":
-        return runGoogleTool("read_email", a);
+        return runGoogleTool("delete_event", a, call.id);
+      case "google_list_emails": {
+        const data = await runGoogleTool("list_emails", a, call.id);
+        if (!data.ok) return data;
+        const messages = Array.isArray(data.messages) ? (data.messages as Record<string, unknown>[]) : [];
+        if (messages.length === 0) return { ok: true, messages: [], summary: "No recent emails." };
+        const lines = ["# Recent Emails", ""];
+        messages.forEach((m, i) => {
+          lines.push(`## ${i + 1}. ${String(m.subject ?? "(no subject)")}`);
+          lines.push(`**From:** ${String(m.from ?? "")}`);
+          if (m.date) lines.push(`**Date:** ${String(m.date)}`);
+          if (m.snippet) lines.push(String(m.snippet));
+          lines.push("");
+        });
+        const summary = `You have ${messages.length} recent email${messages.length === 1 ? "" : "s"}.`;
+        const p = await presentResult({ kind: "email", title: "Recent Emails", summary, content: lines.join("\n").trim() });
+        if (!p) return data;
+        return compactResult(summary, p.resultId, { count: messages.length });
+      }
+      case "google_read_email": {
+        const data = await runGoogleTool("read_email", a, call.id);
+        if (!data.ok) return data;
+        const h = (data.headers || {}) as Record<string, unknown>;
+        const subject = String(h.subject ?? "Email");
+        const lines = [`# ${subject}`];
+        if (h.from) lines.push(`**From:** ${String(h.from)}`);
+        if (h.date) lines.push(`**Date:** ${String(h.date)}`);
+        lines.push("", String(data.body ?? ""));
+        const summary = `Read the email "${subject.slice(0, 80)}"${h.from ? ` from ${String(h.from).slice(0, 60)}` : ""}.`;
+        const p = await presentResult({ kind: "email", title: `Email: ${subject}`, summary, content: lines.join("\n").trim() });
+        if (!p) return data;
+        return compactResult(summary, p.resultId);
+      }
       case "google_send_email":
-        return runGoogleTool("send_email", a);
-      case "google_list_files":
-        return runGoogleTool("list_files", a);
-      case "google_drive_folder":
-        return runGoogleTool("drive_folder", a);
+        return runGoogleTool("send_email", a, call.id);
+      case "google_list_files": {
+        const data = await runGoogleTool("list_files", a, call.id);
+        if (!data.ok) return data;
+        const files = Array.isArray(data.files) ? (data.files as Record<string, unknown>[]) : [];
+        if (files.length === 0) return { ok: true, files: [], summary: "No Drive files found." };
+        const lines = ["# Drive Files", ""];
+        for (const f of files) {
+          lines.push(`## ${String(f.name ?? "(unnamed)")}`);
+          lines.push(`**Type:** ${f.isFolder ? "Folder" : String(f.mimeType ?? "File")}`);
+          if (f.modifiedTime) lines.push(`**Modified:** ${String(f.modifiedTime)}`);
+          if (f.link) lines.push(`[Open in Drive](${String(f.link)})`);
+          lines.push("");
+        }
+        const summary = `Found ${files.length} Drive file${files.length === 1 ? "" : "s"}.`;
+        const p = await presentResult({ kind: "drive", title: "Drive Files", summary, content: lines.join("\n").trim() });
+        if (!p) return data;
+        return compactResult(summary, p.resultId, { count: files.length });
+      }
+      case "google_drive_folder": {
+        const data = await runGoogleTool("drive_folder", a, call.id);
+        if (!data.ok) return data;
+        const folder = (data.folder || {}) as Record<string, unknown>;
+        const folderName = String(folder.name ?? a.folder ?? "Folder");
+        const videos = Array.isArray(data.videos) ? (data.videos as Record<string, unknown>[]) : [];
+        const folders = Array.isArray(data.folders) ? (data.folders as Record<string, unknown>[]) : [];
+        const lines = [
+          `# Drive Folder: ${folderName}`,
+          "",
+          `**Total items:** ${data.totalFiles ?? 0}`,
+          `**Files:** ${data.fileCount ?? 0}`,
+          `**Videos:** ${data.videoCount ?? 0}`,
+          `**Subfolders:** ${data.subfolderCount ?? 0}`,
+          "",
+        ];
+        if (folder.link) lines.push(`[Open folder in Drive](${String(folder.link)})`, "");
+        if (videos.length) {
+          lines.push("## Videos", "");
+          for (const v of videos) lines.push(`- ${String(v.name ?? "video")}${v.folder ? ` (${String(v.folder)})` : ""}${v.link ? ` [link](${String(v.link)})` : ""}`);
+          lines.push("");
+        }
+        if (folders.length) {
+          lines.push("## Subfolders", "");
+          for (const f of folders) lines.push(`- ${String(f.name ?? "folder")}`);
+          lines.push("");
+        }
+        const summary = `Found ${data.videoCount ?? 0} videos and ${data.totalFiles ?? 0} files in ${folderName}.`;
+        const p = await presentResult({ kind: "drive", title: `Drive Folder: ${folderName}`, summary, content: lines.join("\n").trim() });
+        if (!p) return data;
+        return compactResult(summary, p.resultId, { videoCount: data.videoCount ?? 0, totalFiles: data.totalFiles ?? 0 });
+      }
       case "search_youtube": {
         const query = String(a.query ?? "").trim();
         const shouldOpen = a.open === true;
@@ -718,35 +951,187 @@ export default function Home() {
             });
             data = await res.json();
           }
+          let opened: boolean | undefined;
+          let openedUrl: string | undefined;
+          const results = Array.isArray(data.results) ? (data.results as { title?: string; url?: string; channel?: string }[]) : [];
           if (shouldOpen && data.ok) {
-            const results = Array.isArray(data.results) ? (data.results as { url?: string }[]) : [];
             const firstUrl = typeof results[0]?.url === "string" ? results[0].url : "";
             const target = !query ? "https://www.youtube.com/" : firstUrl || `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
-            let opened = false;
+            opened = false;
             try {
               const win = window.open(target, "_blank", "noopener,noreferrer");
               opened = Boolean(win);
             } catch {
               opened = false;
             }
-            return { ...data, opened, openedUrl: opened ? target : undefined };
+            if (opened) openedUrl = target;
           }
+          if (!data.ok) return data;
+          if (query && results.length > 0) {
+            const lines = [`# YouTube: ${query}`, ""];
+            results.forEach((r, i) => {
+              lines.push(`## ${i + 1}. ${r.title || "Video"}`);
+              if (r.channel) lines.push(`**Channel:** ${r.channel}`);
+              if (r.url) lines.push(`[Watch on YouTube](${r.url})`);
+              lines.push("");
+            });
+            const summary = `Found ${results.length} YouTube videos for ${query}.`;
+            const p = await presentResult({ kind: "youtube", title: `YouTube: ${query}`, summary, content: lines.join("\n").trim(), sources: results.filter((r) => r.url).map((r) => ({ title: r.title || "Video", url: r.url as string })) });
+            if (p) {
+              return compactResult(summary, p.resultId, { count: results.length, ...(opened !== undefined ? { opened, openedUrl } : {}) });
+            }
+          }
+          if (opened !== undefined) return { ok: true, results: [], opened, openedUrl };
           return data;
         } catch (e) {
           return { ok: false, error: `YouTube search failed: ${String(e).slice(0, 80)}` };
         }
       }
+      case "web_search": {
+        const query = String(a.query ?? "").trim();
+        if (!query) return { status: "error", summary: "No search query.", message: "No search query." };
+        // ENFORCED IN CODE: every search call is checked and logged before any network request.
+        const gate = checkSearchQuery(query);
+        logSearchGate(gate, query);
+        if (!gate.allowed) {
+          return {
+            status: "blocked",
+            blocked: true,
+            category: gate.category,
+            summary: gate.reason,
+            message:
+              gate.category === "unclear"
+                ? "The request is unclear. Tell the user it isn't a clear request and ask them to clarify. Do not search."
+                : "This is simple/general knowledge. Answer directly from your own knowledge in 1-2 short sentences without searching.",
+          };
+        }
+        try {
+          const res = await fetch("/api/web-search", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query, detailed: a.detailed !== false }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!data?.ok || typeof data.resultId !== "string") {
+            const msg = typeof data?.error === "string" ? data.error : "Web search failed.";
+            if (data?.blocked) {
+              return {
+                status: "blocked",
+                blocked: true,
+                category: data.category,
+                summary: msg,
+                message: "This request does not need a web search. Answer directly from your own knowledge, or if it is unclear, ask the user to clarify.",
+              };
+            }
+            // Show the error in chat, never raw snippets.
+            appendThreadMessage("basanti", `Search failed: ${msg}`);
+            return { status: "error", summary: msg, message: msg };
+          }
+          const p = await presentResult({
+            kind: "web_search",
+            title: String(data.title ?? query),
+            summary: String(data.summary ?? ""),
+            content: String(data.content ?? ""),
+            sources: Array.isArray(data.sources) ? data.sources : [],
+            resultId: data.resultId,
+          });
+          if (!p) return { status: "error", summary: "I could not save the answer.", message: "I could not save the answer." };
+          return compactResult(String(data.summary ?? ""), p.resultId, { count: data.count ?? 0 });
+        } catch (e) {
+          const msg = `Web search failed: ${String(e).slice(0, 80)}`;
+          appendThreadMessage("basanti", `Search failed: ${msg}`);
+          return { status: "error", summary: msg, message: msg };
+        }
+      }
+      case "make_pdf": {
+        const rid = String(a.resultId ?? "").trim() || latestResultIdRef.current;
+        if (!rid) {
+          return { status: "error", summary: "No saved answer to make a PDF from.", message: "No saved answer to make a PDF from." };
+        }
+        // Return immediately: PDF generation runs in the background and the
+        // Download PDF button appears on the card when ready.
+        void makePdfForResult(rid).then(async (r) => {
+          if (!callActiveRef.current || waitingRef.current) return;
+          // Natural, LLM-written completion line (never a fixed script).
+          const action = r.ok
+            ? "just finished making the PDF; it is ready to download in the chat"
+            : "tried to make the PDF but it failed; say clearly that it failed";
+          const line = await requestAckLine(action, false);
+          if (!callActiveRef.current || waitingRef.current) return;
+          const fallback = r.ok ? "Your PDF is ready in the chat." : "Sorry, the PDF failed.";
+          const text = line || fallback;
+          if (agentRef.current?.isReady) {
+            agentRef.current.sendInjectAgentMessage(text, "queue");
+          } else {
+            appendThreadMessage("basanti", text);
+          }
+          if (line) {
+            const key = openingKey(line);
+            if (key) recentOpeningsRef.current = [...recentOpeningsRef.current, key].slice(-10);
+          }
+        });
+        return {
+          status: "ok",
+          summary: "PDF is being created.",
+          message: "A Download PDF button will appear in chat when it is ready.",
+          resultId: rid,
+          pdfPending: true,
+        };
+      }
+      case "get_result_part": {
+        const rid = String(a.resultId ?? "").trim() || latestResultIdRef.current;
+        const query = String(a.query ?? "").trim();
+        if (!rid) return { status: "error", summary: "No saved result found.", message: "No saved result found." };
+        if (!query) return { status: "error", summary: "No question provided.", message: "No question provided." };
+        try {
+          const res = await fetch("/api/results/part", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ resultId: rid, query }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!data?.ok) {
+            const msg = typeof data?.error === "string" ? data.error : "Result not found.";
+            return { status: "error", summary: msg, message: msg };
+          }
+          return {
+            status: "ok",
+            resultId: data.resultId ?? rid,
+            summary: String(data.relevantPart ?? "").slice(0, 200),
+            relevantPart: data.relevantPart,
+            message: data.message || "Use only this relevant part to answer briefly.",
+          };
+        } catch (e) {
+          const msg = `Could not read result: ${String(e).slice(0, 80)}`;
+          return { status: "error", summary: msg, message: msg };
+        }
+      }
+      case "show_capabilities": {
+        const google = Boolean(googleStatusRef.current?.connected);
+        const content = buildCapabilitiesMarkdown(google);
+        const summary = google
+          ? "Full list of Basanti's abilities, including Google Calendar, Gmail and Drive."
+          : "Full list of Basanti's abilities. Google isn't connected yet.";
+        const p = await presentResult({ kind: "capabilities", title: "What Basanti Can Do", summary, content });
+        if (!p) return { status: "error", summary: "Could not show the list.", message: "Could not show the list." };
+        return compactResult("Your full abilities list is in the chat.", p.resultId);
+      }
       default:
         return { ok: false, error: `Unknown tool: ${call.name}` };
     }
-  }, [commitTodos, runGoogleTool]);
+  }, [commitTodos, runGoogleTool, askConfirm, presentResult, makePdfForResult, appendThreadMessage, requestAckLine]);
 
   // ---- Scheduled task runner (Asia/Karachi) ----
   // Checks every 10s for tasks whose scheduledAt has passed. Each due task is
   // claimed via status="running" (a cross-tab lock) and executed exactly once.
-  // On open, overdue tasks run in time order. Barge-in safe: announcements use
-  // the same SpeakQueue, so they stop if the user clicks the mic.
+  // Speech goes through the live Voice Agent when a call is on, otherwise the
+  // local SpeakQueue fallback.
   const speakText = useCallback((msg: string) => {
+    const agent = agentRef.current;
+    if (callActiveRef.current && agent?.isReady) {
+      agent.sendInjectAgentMessage(msg, "queue");
+      return;
+    }
     const q = speakQueueRef.current;
     if (!q) return;
     const rid = `sched-${Date.now()}`;
@@ -876,10 +1261,498 @@ export default function Home() {
   useEffect(() => {
     if (!unlocked) return;
     const id = setInterval(() => { void schedulerTick(); }, 10000);
-    // Small delay so the greeting queue is set up first.
     const t = setTimeout(() => { void schedulerTick(); }, 1500);
     return () => { clearInterval(id); clearTimeout(t); };
   }, [unlocked, schedulerTick]);
+
+  // ---- Silence check-in timer functions ----
+  const SILENCE_DELAY_MS = 12_000;
+  const MAX_SILENCE_FOLLOWUPS = 1;
+
+  const cancelSilenceTimer = useCallback(() => {
+    if (silenceTimerRef.current !== null) {
+      window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+  }, []);
+
+  const resetSilenceFollowups = useCallback(() => {
+    silenceFollowupsRef.current = 0;
+  }, []);
+
+  const startSilenceTimer = useCallback(() => {
+    cancelSilenceTimer();
+    silenceTimerRef.current = window.setTimeout(() => {
+      silenceTimerRef.current = null;
+      if (!callActiveRef.current) return;
+      if (waitingRef.current) return;
+      const agent = agentRef.current;
+      if (!agent?.isReady) return;
+      if (activeFunctionCountRef.current > 0) return;
+      if (speakingRef.current || thinkingRef.current) return;
+      if (schedulerRunningRef.current) return;
+      if (silenceFollowupsRef.current >= MAX_SILENCE_FOLLOWUPS) return;
+      silenceFollowupsRef.current += 1;
+      const ok = agent.sendInjectUserMessage(SILENCE_CHECK_MESSAGE);
+      pushLog("info", `silence check-in ${silenceFollowupsRef.current}/${MAX_SILENCE_FOLLOWUPS} (injected=${ok})`);
+    }, SILENCE_DELAY_MS);
+  }, [cancelSilenceTimer, pushLog]);
+
+  // Spoken "yes"/"no" resolves the latest pending confirmation card.
+  const handleSpokenConfirm = useCallback((utterance: string): boolean => {
+    if (utterance.trim().startsWith("[SILENCE_CHECK]")) return false;
+    const cards = confirmCardsRef.current;
+    if (cards.length === 0) return false;
+    const clean = utterance.trim().toLowerCase().replace(/[.!?,]+$/g, "").trim();
+    const yes = /^(yes|yeah|yep|yup|sure|ok|okay|confirm|confirmed|go ahead|do it|please do|haan|han|ji|ji haan|bilkul|theek hai)\b/.test(clean);
+    const no = /^(no|nope|nahi|nahin|na|cancel|stop|don't|do not|abort|mat karo)\b/.test(clean);
+    if (yes) {
+      resolveConfirm(cards[cards.length - 1].actionId, true);
+      pushLog("info", "confirmation approved by voice");
+      return true;
+    }
+    if (no) {
+      resolveConfirm(cards[cards.length - 1].actionId, false);
+      pushLog("info", "confirmation declined by voice");
+      return true;
+    }
+    return false;
+  }, [resolveConfirm, pushLog]);
+
+  // ---- Voice Agent function calls ----
+  // Quick tasks finish under 2s: say nothing first, just answer. A task still
+  // running after 2s gets ONE natural LLM-written line based on the actual
+  // request; if it is still running after 10s, one honest progress line.
+  const speakWaitingLine = useCallback(async (callId: string, action: string, progress: boolean) => {
+    const line = await requestAckLine(action, progress);
+    if (!line) return;
+    const st = activeCallsRef.current.get(callId);
+    if (!st || st.cancelled) return;
+    if (!callActiveRef.current || waitingRef.current) return;
+    const agent = agentRef.current;
+    if (!agent?.isReady) return;
+    const key = openingKey(line);
+    if (key && recentOpeningsRef.current.slice(-10).includes(key)) return;
+    agent.sendInjectAgentMessage(line, "queue");
+    if (key) recentOpeningsRef.current = [...recentOpeningsRef.current, key].slice(-10);
+    pushLog("info", `waiting line (${progress ? "progress" : "ack"}): ${line}`);
+  }, [requestAckLine, pushLog]);
+
+  const handleFunctionCall = useCallback(async (call: AgentFunctionCall) => {
+    let args: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(call.arguments || "{}");
+      if (parsed && typeof parsed === "object") args = parsed as Record<string, unknown>;
+    } catch {
+      /* ignore malformed args */
+    }
+    const state: { cancelled: boolean; timers: number[] } = { cancelled: false, timers: [] };
+    activeCallsRef.current.set(call.id, state);
+    activeFunctionCountRef.current += 1;
+    cancelSilenceTimer();
+    setThinking(true);
+    pushLog("info", `function ${call.name} started`);
+
+    if (call.name !== "make_pdf") {
+      const action = describeCall(call.name, args);
+      // Under 2 seconds: no waiting line at all — the answer itself is enough.
+      state.timers.push(window.setTimeout(() => {
+        if (state.cancelled || waitingRef.current) return;
+        if (!activeCallsRef.current.has(call.id)) return;
+        void speakWaitingLine(call.id, action, false);
+      }, 2000));
+      // Over 10 seconds: one honest progress line, once.
+      state.timers.push(window.setTimeout(() => {
+        if (state.cancelled || waitingRef.current) return;
+        if (!activeCallsRef.current.has(call.id)) return;
+        void speakWaitingLine(call.id, action, true);
+      }, 10000));
+    }
+
+    const startedAt = performance.now();
+    let result: Record<string, unknown>;
+    try {
+      result = await Promise.race([
+        executeTool({ name: call.name, args, id: call.id }),
+        new Promise<Record<string, unknown>>((resolve) => {
+          window.setTimeout(() => resolve({ ok: false, error: "Request timed out after 20 seconds.", timedOut: true }), 20000);
+        }),
+      ]);
+    } catch (e) {
+      result = { ok: false, error: String(e).slice(0, 200) };
+    }
+
+    for (const t of state.timers) window.clearTimeout(t);
+    state.timers = [];
+    activeCallsRef.current.delete(call.id);
+    activeFunctionCountRef.current = Math.max(0, activeFunctionCountRef.current - 1);
+    setThinking(false);
+
+    // Cancel any confirmation card this call left unanswered (e.g. timeout).
+    const confirmIds = callConfirmsRef.current.get(call.id) ?? [];
+    callConfirmsRef.current.delete(call.id);
+    for (const id of confirmIds) {
+      if (confirmResolversRef.current.has(id)) resolveConfirm(id, false);
+    }
+
+    if (state.cancelled) {
+      pushLog("warn", `function ${call.name} cancelled — response not sent`);
+      return;
+    }
+    if (result.timedOut) pushLog("error", `function ${call.name} timed out after 20s`);
+    else pushLog("info", `function ${call.name} finished in ${Math.round(performance.now() - startedAt)}ms`);
+    const ok = agentRef.current?.sendFunctionCallResponse(call.id, call.name, JSON.stringify(result), call.thought_signature);
+    if (!ok) pushLog("error", `function ${call.name}: could not send response (agent not ready)`);
+  }, [executeTool, pushLog, cancelSilenceTimer, resolveConfirm, speakWaitingLine]);
+
+  // ---- Typed text chat: text-only (/api/chat, Gemini -> Groq fallback), no TTS ----
+  const sendTyped = useCallback(async (raw: string) => {
+    const userText = raw.trim();
+    if (!userText) return;
+    setError(null);
+    setText("");
+
+    const history = turnsRef.current
+      .filter((t) => !t.streaming)
+      .slice(-6)
+      .map((t) => ({ role: t.who === "you" ? "user" : "model", text: t.text }));
+    const ctx = buildContext();
+    appendThreadMessage("you", userText);
+    setThinking(true);
+
+    const replyId = `typed-${++typedReplyIdRef.current}`;
+    const threadId = activeThreadIdRef.current;
+    setTurns((cur) => {
+      const next = [...cur, { who: "basanti" as const, text: "", streaming: true, replyId }];
+      turnsRef.current = next;
+      return next;
+    });
+
+    let fullReply = "";
+    let pendingToolCalls: ToolCall[] = [];
+    let servedProvider: string | undefined;
+    let servedModel: string | undefined;
+    const startedAt = performance.now();
+
+    const readSSE = async (response: Response) => {
+      const reader = response.body!.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const line of lines) {
+          const s = line.trim();
+          if (!s.startsWith("data:")) continue;
+          const payload = s.slice(5).trim();
+          if (!payload) continue;
+          let obj: Record<string, unknown>;
+          try {
+            obj = JSON.parse(payload) as Record<string, unknown>;
+          } catch {
+            continue;
+          }
+          if (obj.t === "delta" && typeof obj.text === "string") {
+            fullReply += obj.text;
+            setTurns((cur) => cur.map((turn) => (turn.replyId === replyId ? { ...turn, text: fullReply } : turn)));
+          } else if (obj.t === "tool_calls" && Array.isArray(obj.calls)) {
+            pendingToolCalls = obj.calls as ToolCall[];
+          } else if (obj.t === "done") {
+            servedProvider = obj.provider === "groq" ? "groq" : obj.provider === "gemini" ? "gemini" : undefined;
+            servedModel = typeof obj.model === "string" ? obj.model : undefined;
+          } else if (obj.t === "error") {
+            const msg = typeof obj.detail === "string" ? obj.detail : "Basanti could not reply. Please try again.";
+            setError(msg);
+            pushLog("error", `chat: ${msg}`);
+          }
+        }
+      }
+    };
+
+    try {
+      let res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: userText, history, context: ctx }),
+      });
+      if (!res.ok || !res.body) {
+        const j = await res.json().catch(() => ({}));
+        const msg = (j as { error?: string; detail?: string })?.error || (j as { detail?: string })?.detail || "Basanti could not reply. Try again.";
+        setError(msg);
+        pushLog("error", `chat: ${msg}`);
+        setThinking(false);
+        setTurns((cur) => cur.filter((x) => x.replyId !== replyId));
+        return;
+      }
+      await readSSE(res);
+
+      if (pendingToolCalls.length > 0) {
+        const calls = pendingToolCalls;
+        const toolResults = await Promise.all(
+          calls.map(async (c) => ({
+            name: c.name,
+            id: c.id,
+            response: await executeTool(c),
+          }))
+        );
+        const ctx2 = buildContext();
+        fullReply = "";
+        setTurns((cur) => cur.map((turn) => (turn.replyId === replyId ? { ...turn, text: "" } : turn)));
+        res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: userText, history, context: ctx2, toolCalls: calls, toolResults }),
+        });
+        if (!res.ok || !res.body) {
+          const j = await res.json().catch(() => ({}));
+          const msg = (j as { error?: string })?.error || "Chat failed. Please try again.";
+          setError(msg);
+          pushLog("error", `chat: ${msg}`);
+          setThinking(false);
+          setTurns((cur) => cur.filter((x) => x.replyId !== replyId));
+          return;
+        }
+        await readSSE(res);
+      }
+
+      const finalText = fullReply.trim();
+      setTurns((cur) => {
+        const next = cur
+          .map((turn) => (turn.replyId === replyId ? { ...turn, who: "basanti" as const, text: finalText, streaming: false, provider: servedProvider, model: servedModel } : turn))
+          .filter((turn) => !(turn.replyId === replyId && !finalText));
+        turnsRef.current = next;
+        return next;
+      });
+      if (finalText && threadId) {
+        const now = Date.now();
+        commitThreads(threadsRef.current.map((th) =>
+          th.id === threadId
+            ? { ...th, messages: [...th.messages, { who: "basanti" as const, text: finalText, at: now, provider: servedProvider, model: servedModel }], updatedAt: now }
+            : th
+        ));
+      }
+      pushLog("info", `typed reply ${Math.round(performance.now() - startedAt)}ms`);
+    } catch {
+      setError("Network error. Please try again.");
+      pushLog("error", "chat: network error");
+      setTurns((cur) => cur.filter((x) => x.replyId !== replyId));
+    } finally {
+      setThinking(false);
+    }
+  }, [buildContext, appendThreadMessage, commitThreads, executeTool, pushLog]);
+
+  // ---- Voice call: Play / Stop ----
+  const stopCall = useCallback(() => {
+    callActiveRef.current = false;
+    setCallActive(false);
+    cancelSilenceTimer();
+    resetSilenceFollowups();
+    waitingRef.current = false;
+    for (const st of activeCallsRef.current.values()) {
+      st.cancelled = true;
+      for (const t of st.timers) window.clearTimeout(t);
+      st.timers = [];
+    }
+    activeCallsRef.current.clear();
+    activeFunctionCountRef.current = 0;
+    callConfirmsRef.current.clear();
+    for (const card of [...confirmCardsRef.current]) resolveConfirm(card.actionId, false);
+    const client = agentRef.current;
+    agentRef.current = null;
+    client?.stop();
+    setListening(false);
+    setThinking(false);
+    setSpeaking(false);
+    setAmplitude(0);
+    setAgentStatus("stopped");
+    pushLog("info", "call stopped");
+  }, [cancelSilenceTimer, resetSilenceFollowups, resolveConfirm, pushLog]);
+
+  const startCall = useCallback(async () => {
+    if (callActiveRef.current) return;
+    setError(null);
+    callActiveRef.current = true;
+    setCallActive(true);
+    resetSilenceFollowups();
+    setAgentStatus("connecting");
+    pushLog("info", "call starting");
+
+    const client = new AgentClient({
+      onStatus: (status) => {
+        if (agentRef.current !== client) return;
+        setAgentStatus(status);
+        setListening(status === "ready");
+        pushLog(status === "error" ? "error" : "info", `call status: ${status}`);
+        if (status === "stopped") {
+          setThinking(false);
+          setSpeaking(false);
+          // A failed start (mic denied / no audio support) calls stop() from
+          // inside the client; reset the call button so the user can retry.
+          if (callActiveRef.current) {
+            callActiveRef.current = false;
+            setCallActive(false);
+            setListening(false);
+            cancelSilenceTimer();
+            if (agentRef.current === client) agentRef.current = null;
+          }
+        }
+      },
+      onConversation: (role, content) => {
+        if (agentRef.current !== client) return;
+        const clean = content.trim();
+        if (!clean || clean.startsWith("[SILENCE_CHECK]")) return;
+        if (role === "user") {
+          cancelSilenceTimer();
+          resetSilenceFollowups();
+          // "yes"/"no" on a pending confirmation card wins over stop/wait.
+          const handledConfirm = handleSpokenConfirm(clean);
+          const isStop = !handledConfirm && /^(stop|stop it|stop now|stop please|please stop|cancel|cancel that|abort|ruko|ruk|bas|band karo|chhodo)\b/i.test(clean);
+          // "wait" / "hold on": stop waiting lines and stay silent until the
+          // user speaks again (a normal utterance clears the flag).
+          const isWait = !handledConfirm && !isStop && /^(wait|wait a (sec|second|moment|minute)|hold on|one moment|one sec|one second|just a (sec|second|moment)|please wait|ruko|ruk|ek minute|ek second|thoda ruko)\b/i.test(clean);
+          waitingRef.current = isWait;
+          if (isWait) {
+            for (const st of activeCallsRef.current.values()) {
+              for (const t of st.timers) window.clearTimeout(t);
+              st.timers = [];
+            }
+          }
+          if (!isWait && !isStop) lastUserTextRef.current = clean;
+          if (isStop) {
+            appendThreadMessage("you", clean);
+            stopCall();
+            return;
+          }
+        } else {
+          setThinking(false);
+          const key = openingKey(clean);
+          if (key) {
+            const prev = recentOpeningsRef.current;
+            recentOpeningsRef.current = [...prev, key].slice(-10);
+          }
+        }
+        appendThreadMessage(role === "user" ? "you" : "basanti", clean);
+        client.updateContext(buildAgentContext());
+      },
+      onUserStartedSpeaking: () => {
+        if (agentRef.current !== client) return;
+        cancelSilenceTimer();
+        resetSilenceFollowups();
+        setSpeaking(false);
+        setThinking(false);
+      },
+      onAgentThinking: () => {
+        if (agentRef.current !== client) return;
+        cancelSilenceTimer();
+        setThinking(true);
+      },
+      onPlaybackStart: () => {
+        if (agentRef.current !== client) return;
+        cancelSilenceTimer();
+        setThinking(false);
+        setSpeaking(true);
+      },
+      onPlaybackIdle: () => {
+        if (agentRef.current !== client) return;
+        setSpeaking(false);
+        if (callActiveRef.current) startSilenceTimer();
+      },
+      onAgentAudioDone: () => {
+        if (agentRef.current === client) setThinking(false);
+      },
+      onFunctionCall: (calls) => {
+        if (agentRef.current !== client) return;
+        for (const c of calls) void handleFunctionCall(c);
+      },
+      onFunctionCallCancelled: (ids) => {
+        for (const id of ids) {
+          const st = activeCallsRef.current.get(id);
+          if (st) {
+            st.cancelled = true;
+            for (const t of st.timers) window.clearTimeout(t);
+            st.timers = [];
+          }
+        }
+        pushLog("warn", `function call cancelled: ${ids.join(", ")}`);
+      },
+      onError: (message) => {
+        pushLog("error", message);
+        // Provider/agent error text stays in the console, not on screen.
+        if (!message.startsWith("Deepgram:")) setError(message);
+        pulseAvatar("error");
+      },
+      onWarning: (message) => {
+        pushLog("warn", message);
+      },
+      onLog: (message) => {
+        pushLog("info", message);
+      },
+    });
+    agentRef.current = client;
+    await client.start({
+      urdu: urduRef.current,
+      context: buildAgentContext(),
+      googleConnected: Boolean(googleStatusRef.current?.connected),
+    });
+    if (!callActiveRef.current && agentRef.current === client) {
+      client.stop();
+      agentRef.current = null;
+    }
+  }, [
+    appendThreadMessage, buildAgentContext, cancelSilenceTimer, resetSilenceFollowups,
+    handleFunctionCall, handleSpokenConfirm, pushLog, pulseAvatar, startSilenceTimer, stopCall,
+  ]);
+
+  const toggleUrdu = useCallback(() => {
+    const next = !urduRef.current;
+    urduRef.current = next;
+    setUrdu(next);
+    agentRef.current?.setUrdu(next);
+    pushLog("info", `listen language: ${next ? "Urdu (nova-3)" : "English (flux-general-en)"}`);
+  }, [pushLog]);
+
+  // Handle a tool/shortcut prompt: prefill the input with the prompt prefix.
+  useEffect(() => {
+    if (pendingPrompt !== null) {
+      setText(pendingPrompt);
+      setPendingPrompt(null);
+    }
+  }, [pendingPrompt]);
+
+  // ---- Google connection state (sidebar widget + tool gating) ----
+  useEffect(() => afterMainScreen(() => {
+    void fetch("/api/google/status", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((j) => setGoogleStatus({ connected: Boolean(j?.connected), email: j?.email ?? null }))
+      .catch(() => setGoogleStatus({ connected: false, email: null }));
+    // Re-read on OAuth return (?google=connected).
+  }), []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const q = new URLSearchParams(window.location.search).get("google");
+    if (!q) return;
+    window.history.replaceState({}, "", "/app");
+    if (q === "connected") setGoogleStatus((s) => ({ connected: true, email: s?.email ?? null }));
+    else if (q.startsWith("error:")) {
+      const msg = `Google sign-in failed: ${decodeURIComponent(q.slice(6))}`;
+      setError(msg);
+      pushLog("error", msg);
+    }
+  }, [pushLog]);
+
+  const router = useRouter();
+  const logout = useCallback(async () => {
+    try {
+      await fetch("/api/auth", { method: "DELETE" });
+    } catch {
+      /* ignore */
+    }
+    router.replace("/login");
+  }, [router]);
 
   // Auto-scroll the chat to the newest message after each render.
   useEffect(() => {
@@ -891,88 +1764,21 @@ export default function Home() {
     return () => cancelAnimationFrame(raf);
   }, [turns, thinking, activeThreadId, chatCollapsed, confirmCards]);
 
-  // One persistent Web Audio graph plays streamed Deepgram PCM directly.
+  // Local SpeakQueue is kept only for scheduled-task announcements when no
+  // live Voice Agent call is active.
   useEffect(() => {
-    let rafId = 0;
     let q: SpeakQueue;
-    const publishCaption = (replyId: string, text: string) => {
-      setTurns((current) => current.map((turn) =>
-        turn.streaming && turn.replyId === replyId ? { ...turn, text } : turn
-      ));
-    };
     try {
       q = new SpeakQueue({
-        onChunkStart: (text, replyId) => {
-          if (assistantReplyRef.current?.id !== replyId) return;
-          const base = captionTextRef.current;
-          captionChunkRef.current = { id: replyId, text, base, visibleWords: 1 };
-          const firstWord = text.trim().split(/\s+/u)[0] || "";
-          publishCaption(replyId, [base, firstWord].filter(Boolean).join(" "));
-        },
-        onChunkProgress: (text, playedMs, totalMs, replyId) => {
-          if (assistantReplyRef.current?.id !== replyId) return;
-          let chunk = captionChunkRef.current;
-          if (!chunk || chunk.id !== replyId || chunk.text !== text) {
-            chunk = { id: replyId, text, base: captionTextRef.current, visibleWords: 0 };
-            captionChunkRef.current = chunk;
-          }
-          const words = text.trim().split(/\s+/u).filter(Boolean);
-          if (!words.length) return;
-          const ratio = totalMs > 0 ? playedMs / totalMs : playedMs / (words.length * 310);
-          const visible = Math.min(words.length, Math.max(1, Math.ceil(ratio * words.length)));
-          if (visible <= chunk.visibleWords) return;
-          chunk.visibleWords = visible;
-          publishCaption(replyId, [chunk.base, words.slice(0, visible).join(" ")].filter(Boolean).join(" "));
-        },
-        onChunkEnd: (text, replyId) => {
-          if (assistantReplyRef.current?.id !== replyId) return;
-          const chunk = captionChunkRef.current;
-          const base = chunk?.id === replyId ? chunk.base : captionTextRef.current;
-          captionTextRef.current = [base, text.trim()].filter(Boolean).join(" ");
-          captionChunkRef.current = null;
-          publishCaption(replyId, captionTextRef.current);
-        },
-        onTurnFinished: (replyId) => finalizeAssistantReply(replyId, false),
-        onTurnCancelled: (replyId) => finalizeAssistantReply(replyId, true),
-        onPlayStart: () => {
-          setSpeaking(true);
-          if (!rafId) rafId = requestAnimationFrame(tickAmplitude);
-        },
+        onPlayStart: () => setSpeaking(true),
         onPlayEnd: () => {
           setSpeaking(false);
-          if (rafId) cancelAnimationFrame(rafId);
-          rafId = 0;
           setAmplitude(0);
-          // After Basanti finishes speaking, start the silence check-in countdown.
-          startSilenceTimerRef.current();
-        },
-        onFirstTtsChunk: (ms) => {
-          const t = turnTimingRef.current;
-          if (t.ttsLogged) return;
-          t.ttsLogged = true;
-          console.log(`[timing] first TTS chunk +${ms}ms from turn end`);
-        },
-        onFirstAudioPlayed: (ms) => {
-          const t = turnTimingRef.current;
-          if (t.audioLogged) return;
-          t.audioLogged = true;
-          console.log(`[timing] first audio played +${ms}ms from turn end`);
         },
         onError: (msg) => {
+          pushLog("error", `tts: ${msg}`);
           setError(msg);
           pulseAvatar("error");
-        },
-        onMetrics: (m) => {
-          const t = inflightTimingRef.current;
-          setLastTiming({
-            sttMs: t.sttMs,
-            geminiTtftMs: t.geminiTtftMs,
-            geminiTotalMs: t.geminiTotalMs,
-            ttsMs: m.ttsMs,
-            firstAudioMs: m.firstAudioMs,
-            speakTotalMs: m.totalMs,
-          });
-          console.log(`[timing] TTS streams [${m.ttsMs.join(", ")}]ms | first-audio ${m.firstAudioMs}ms | speak-total ${m.totalMs}ms`);
         },
       });
     } catch {
@@ -980,13 +1786,23 @@ export default function Home() {
       return;
     }
     speakQueueRef.current = q;
-    void fetch("/api/warm", { method: "POST", cache: "no-store" }).catch(() => {});
+    return () => {
+      q.destroy();
+      if (speakQueueRef.current === q) speakQueueRef.current = null;
+    };
+  }, [pushLog, pulseAvatar]);
 
-    function tickAmplitude() {
-      const analyser = q.audioAnalyser;
-      if (!q.isPlaying) {
-        rafId = 0;
-        setAmplitude(0);
+  // Lip sync: read the live audio analyser (agent player or scheduler SpeakQueue).
+  useEffect(() => {
+    if (!speaking) {
+      setAmplitude(0);
+      return;
+    }
+    let rafId = 0;
+    const tick = () => {
+      const analyser = agentRef.current?.audioAnalyser ?? speakQueueRef.current?.audioAnalyser ?? null;
+      if (!analyser) {
+        rafId = requestAnimationFrame(tick);
         return;
       }
       const data = new Uint8Array(analyser.fftSize);
@@ -1005,508 +1821,49 @@ export default function Home() {
           setAmplitude(next);
         }
       }
-      rafId = requestAnimationFrame(tickAmplitude);
-    }
-
-    // No fixed greeting on load — Basanti waits for the user to speak first,
-    // then the silence check-in engages her proactively if they go quiet.
-
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
     return () => {
-      if (greetingTimeoutRef.current !== null) window.clearTimeout(greetingTimeoutRef.current);
-      greetingTimeoutRef.current = null;
-      q.destroy();
-      if (rafId) cancelAnimationFrame(rafId);
-      if (speakQueueRef.current === q) speakQueueRef.current = null;
+      cancelAnimationFrame(rafId);
+      setAmplitude(0);
     };
-  }, [unlocked, pulseAvatar, finalizeAssistantReply]);
+  }, [speaking]);
 
-  const pushHistory = useCallback((): { role: "user" | "model"; text: string }[] => {
-    return turns
-      .filter((t) => !t.streaming)
-      .slice(-6)
-      .map((t) => ({ role: t.who === "you" ? "user" : "model", text: t.text }));
-  }, [turns]);
-
-  // Core chat: streams deltas, handles tool_calls, and if the model issued
-  // function calls, executes them locally and sends a follow-up request with
-  // the function responses so the LLM can produce the final spoken reply.
-  // Text-mode sends (typed) stream text only — no audio is fetched or played.
-  const send = useCallback(
-    async (raw: string, opts?: SendOpts) => {
-      const source = opts?.source ?? "greeting";
-      const speakThisReply = source !== "text";
-      const isSilenceCheck = source === "silence";
-      const userText = raw.trim();
-      if (!userText) return;
-      setError(null);
-      setLastTiming(null);
-      // A new turn (real user input) cancels any pending silence check-in
-      // and resets the consecutive follow-up counter.
-      cancelSilenceTimerRef.current();
-      if (!isSilenceCheck) resetSilenceFollowupsRef.current();
-      chatAbortRef.current?.abort();
-      const requestController = new AbortController();
-      chatAbortRef.current = requestController;
-      const speechEndAt = pendingSpeechEndRef.current || performance.now();
-      pendingSpeechEndRef.current = 0;
-      turnTimingRef.current = { speechEndAt, llmLogged: false, ttsLogged: false, audioLogged: false };
-      console.log(`[timing] turn end → request start +${Math.round(performance.now() - speechEndAt)}ms`);
-      const history = pushHistory();
-      const ctx = buildContext();
-      // Persist the user message to the active thread (auto-titles it).
-      // Silence check-in messages are hidden from saved history.
-      const aid = activeThreadIdRef.current;
-      if (aid && !isSilenceCheck) {
-        const now = Date.now();
-        const next = threadsRef.current.map((t) =>
-          t.id === aid
-            ? { ...t, messages: [...t.messages, { who: "you" as const, text: userText, at: now }], updatedAt: now,
-                title: t.messages.length === 0 ? titleFromFirst(userText) : t.title }
-            : t
-        );
-        commitThreads(next);
-      }
-      // Silence check-in messages are hidden from the chat panel too.
-      if (!isSilenceCheck) setTurns((t) => [...t, { who: "you", text: userText }]);
-      setText("");
-      setThinking(true);
-      turnStartRef.current = performance.now();
-
-      inflightTimingRef.current = {};
-
-      const replyId = nextReplyId();
-      const q = speakQueueRef.current;
-      if (q && speakThisReply) q.start(replyId, speechEndAt);
-      assistantReplyRef.current = { id: replyId, threadId: isSilenceCheck ? null : aid, text: "" };
-      captionTextRef.current = "";
-      captionChunkRef.current = null;
-      setTurns((t) => [...t, { who: "basanti", text: "", streaming: true, replyId }]);
-
-      let fullReply = "";
-      let queuedChars = 0;
-      let firstSpeechQueued = false;
-      const queueSpeech = (finished = false) => {
-        const marker = fullReply.indexOf("[roman]");
-        const spoken = marker === -1 ? fullReply : fullReply.slice(0, marker);
-        let chunk;
-        while ((chunk = takeSpeechChunk(spoken.slice(queuedChars), finished || marker !== -1))) {
-          if (!firstSpeechQueued) {
-            firstSpeechQueued = true;
-            console.log(
-              `[timing] first sentence queued for TTS +${Math.round(performance.now() - speechEndAt)}ms from turn end`
-            );
-          }
-          void q?.fetchSentence(chunk.text, replyId, lang);
-          queuedChars += chunk.consumed;
-        }
-      };
-      let geminiTtftMs: number | undefined;
-      let geminiTotalMs: number | undefined;
-      let pendingToolCalls: ToolCall[] = [];
-      let servedProvider: "gemini" | "groq" | undefined;
-      let servedModel: string | undefined;
-
-      try {
-        // Phase 1: initial request (with tools). May return text, tool calls, or both.
-        let res = await fetch("/api/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: userText, history, context: ctx }),
-          signal: requestController.signal,
-        });
-        if (!res?.ok || !res.body) {
-          const j = await res?.json().catch(() => ({}));
-          if (!requestController.signal.aborted) setError(j?.error || j?.detail || "Basanti could not reply. Try again.");
-          setThinking(false);
-          setTurns((t) => t.filter((x) => !x.streaming));
-          return;
-        }
-
-        const readSSE = async (response: Response) => {
-          const reader = response.body!.getReader();
-          const dec = new TextDecoder();
-          let buf = "";
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += dec.decode(value, { stream: true });
-            const lines = buf.split("\n");
-            buf = lines.pop() || "";
-            for (const line of lines) {
-              const s = line.trim();
-              if (!s.startsWith("data:")) continue;
-              const payload = s.slice(5).trim();
-              if (!payload) continue;
-              let obj: any;
-              try {
-                obj = JSON.parse(payload);
-              } catch {
-                continue;
-              }
-              if (obj.t === "delta" && obj.text) {
-                if (!turnTimingRef.current.llmLogged) {
-                  turnTimingRef.current.llmLogged = true;
-                  console.log(`[timing] first LLM token +${Math.round(performance.now() - turnTimingRef.current.speechEndAt)}ms from turn end`);
-                }
-                fullReply += obj.text;
-                if (assistantReplyRef.current?.id === replyId) assistantReplyRef.current.text = fullReply;
-                queueSpeech();
-              } else if (obj.t === "tool_calls") {
-                pendingToolCalls = obj.calls as ToolCall[];
-              } else if (obj.t === "done") {
-                geminiTtftMs = obj.geminiTtftMs;
-                geminiTotalMs = obj.geminiTotalMs;
-                servedProvider = obj.provider === "groq" ? "groq" : obj.provider === "gemini" ? "gemini" : undefined;
-                servedModel = typeof obj.model === "string" ? obj.model : undefined;
-                inflightTimingRef.current.geminiTtftMs = geminiTtftMs;
-                inflightTimingRef.current.geminiTotalMs = geminiTotalMs;
-                // Badge the streaming bubble with the provider that answered.
-                setTurns((current) => current.map((turn) =>
-                  turn.streaming && turn.replyId === replyId
-                    ? { ...turn, provider: servedProvider, model: servedModel, fallback: obj.fallback === true }
-                    : turn
-                ));
-              } else if (obj.t === "error") {
-                setError(obj.detail || "Basanti could not reply. Please try again.");
-              }
-            }
-          }
-        };
-
-        await readSSE(res);
-
-        // Phase 2: if the model issued function calls, execute them on the
-        // client and send the results back so Gemini can produce the reply.
-        if (pendingToolCalls.length > 0) {
-          const calls = pendingToolCalls;
-          const toolResults = await Promise.all(
-            calls.map(async (c) => ({
-              name: c.name,
-              id: c.id,
-              response: await executeTool(c),
-            }))
-          );
-
-          // Rebuild context AFTER tools ran (todos/weather may have changed).
-          const ctx2 = buildContext();
-          // The tool follow-up starts a fresh text stream within this turn.
-          fullReply = "";
-          queuedChars = 0;
-
-          // Phase 2 must replay the original user text so Gemini sees
-          // user -> model(functionCall) -> user(functionResponse).
-          res = await fetch("/api/chat", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              text: userText,
-              history,
-              context: ctx2,
-              toolCalls: calls,
-              toolResults,
-            }),
-            signal: requestController.signal,
-          });
-          if (!res.ok || !res.body) {
-            const j = await res.json().catch(() => ({}));
-            setError(j.error || j.detail || "Chat failed. Please try again.");
-            setThinking(false);
-            setTurns((t) => t.filter((x) => !x.streaming));
-            return;
-          }
-          await readSSE(res);
-        }
-
-        if (assistantReplyRef.current?.id === replyId) {
-          assistantReplyRef.current.text = fullReply.trim();
-          assistantReplyRef.current.provider = servedProvider;
-          assistantReplyRef.current.model = servedModel;
-        }
-        setThinking(false);
-
-        if (speakThisReply) {
-          // Text stays hidden until corresponding Deepgram audio is playing.
-          // Speak the rest, even if the model omitted final punctuation.
-          queueSpeech(true);
-
-          const sttMs = sttStartRef.current
-            ? Math.round(turnStartRef.current - sttStartRef.current)
-            : undefined;
-          inflightTimingRef.current.sttMs = sttMs;
-
-          const sq = speakQueueRef.current;
-          if (sq) {
-            setLastTiming({ sttMs, geminiTtftMs, geminiTotalMs });
-            console.log(
-              `[timing] STT ${sttMs ?? "–"}ms | LLM TTFT ${geminiTtftMs ?? "–"}ms total ${geminiTotalMs ?? "–"}ms (audio pending)`
-            );
-            sq.finishStream(replyId);
-          } else {
-            setLastTiming({ sttMs, geminiTtftMs, geminiTotalMs });
-          }
-        } else {
-          // Text mode: no audio was queued — finalize the reply immediately.
-          const sttMs = sttStartRef.current
-            ? Math.round(turnStartRef.current - sttStartRef.current)
-            : undefined;
-          inflightTimingRef.current.sttMs = sttMs;
-          setLastTiming({ sttMs, geminiTtftMs, geminiTotalMs });
-          console.log(`[timing] STT ${sttMs ?? "–"}ms | LLM TTFT ${geminiTtftMs ?? "–"}ms total ${geminiTotalMs ?? "–"}ms | text-only (no TTS)`);
-          finalizeAssistantReply(replyId, false);
-        }
-      } catch {
-        if (!requestController.signal.aborted) setError("Network error. Please try again.");
-        setThinking(false);
-        setTurns((t) => t.filter((x) => !x.streaming));
-      } finally {
-        if (chatAbortRef.current === requestController) chatAbortRef.current = null;
-      }
-    },
-    [pushHistory, buildContext, executeTool, lang, nextReplyId, commitThreads, pulseAvatar, finalizeAssistantReply]
-  );
-  sendRef.current = send;
-
-  // Handle a tool/shortcut prompt: prefill the input with the prompt prefix.
-  useEffect(() => {
-    if (pendingPrompt !== null) {
-      setText(pendingPrompt);
-      setPendingPrompt(null);
-    }
-  }, [pendingPrompt]);
-
-  // ---- Mic: continuous Deepgram Nova-3 streaming STT ----
-  // The mic stays open in continuous listening: partial words show up live in
-  // the transcript line, a turn ends after 500ms of local VAD silence (resuming
-  // speech cancels the countdown and continues the same utterance), and
-  // speaking over Basanti or pressing the mic barges in instantly.
-  const currentTranscript = useCallback(() => joinTranscript(committedRef.current, interimRef.current), []);
-
-  const resetTranscript = useCallback(() => {
-    committedRef.current = "";
-    interimRef.current = "";
-    setLiveTranscript("");
-  }, []);
-
-  const finishVoiceTurn = useCallback(
-    (reason: "silence" | "manual") => {
-      const transcript = currentTranscript().trim();
-      awaitingSpeechRef.current = true;
-      resetTranscript();
-      if (!transcript) {
-        silenceStartAtRef.current = 0;
-        return;
-      }
-      const now = performance.now();
-      pendingSpeechEndRef.current = now;
-      const silenceAt = silenceStartAtRef.current;
-      silenceStartAtRef.current = 0;
-      console.log(
-        `[timing] turn end (${reason})${silenceAt ? ` +${Math.round(now - silenceAt)}ms from silence start` : ""}`
-      );
-      void sendRef.current(transcript, { source: "voice" });
-    },
-    [currentTranscript, resetTranscript]
-  );
-
-  const prefetchDeepgramToken = useCallback(async () => {
-    try {
-      const res = await fetch("/api/deepgram/token", { method: "POST", cache: "no-store" });
-      const j = await res.json().catch(() => ({}));
-      if (j?.ok && typeof j.token === "string") {
-        tokenRef.current = {
-          token: j.token,
-          expiresAt: Date.now() + (Number(j.expiresIn) || 60) * 1000,
-        };
-      }
-    } catch {
-      /* server-bridge streaming will be used */
-    }
-  }, []);
-
-  const startStreamRef = useRef<() => void>(() => {});
-
-  const startStream = useCallback(() => {
-    if (streamRef.current) return;
-    const cached = tokenRef.current;
-    const token = cached && cached.expiresAt > Date.now() + 2000 ? cached.token : undefined;
-    const session = new DeepgramStreamSession({ token, language: "multi" });
-    streamRef.current = session;
-
-    const handleSpeechStart = () => {
-      awaitingSpeechRef.current = false;
-      silenceStartAtRef.current = 0;
-      sttStartRef.current = performance.now();
-      const active =
-        speakingRef.current ||
-        thinkingRef.current ||
-        Boolean(chatAbortRef.current) ||
-        greetingTimeoutRef.current !== null;
-      if (active) {
-        console.log("[timing] barge-in (user speech)");
-        bargeIn();
-      }
-    };
-
-    void session
-      .start({
-        onSpeechStarted: handleSpeechStart,
-        onSilenceStarted: () => {
-          silenceStartAtRef.current = performance.now();
-          console.log("[timing] silence start");
-        },
-        onTurnEnded: () => {
-          finishVoiceTurn("silence");
-        },
-        onTranscript: (transcript, isFinal) => {
-          if (!listeningActiveRef.current) return;
-          if (awaitingSpeechRef.current) {
-            // Drop late finals from the previous utterance; an interim result
-            // means new speech even if local VAD was late.
-            if (isFinal) return;
-            handleSpeechStart();
-          }
-          if (isFinal) {
-            if (transcript.trim()) {
-              committedRef.current = joinTranscript(committedRef.current, transcript);
-            }
-            interimRef.current = "";
-          } else {
-            interimRef.current = transcript;
-          }
-          setLiveTranscript(currentTranscript());
-        },
-        onError: (msg) => {
-          if (streamRef.current === session) streamRef.current = null;
-          session.stop();
-          listeningActiveRef.current = false;
-          setListening(false);
-          resetTranscript();
-          setError(msg);
-        },
-        onClose: () => {
-          if (streamRef.current === session) streamRef.current = null;
-          if (listeningActiveRef.current && restartTimerRef.current === null) {
-            restartTimerRef.current = window.setTimeout(() => {
-              restartTimerRef.current = null;
-              if (listeningActiveRef.current && !streamRef.current) startStreamRef.current();
-            }, 300);
-          }
-        },
-      })
-      .then((ok) => {
-        if (ok) return;
-        if (streamRef.current === session) streamRef.current = null;
-        if (listeningActiveRef.current) {
-          listeningActiveRef.current = false;
-          setListening(false);
-          resetTranscript();
-        }
-      });
-  }, [bargeIn, currentTranscript, finishVoiceTurn, resetTranscript]);
-  startStreamRef.current = startStream;
-
-  const stopListening = useCallback(() => {
-    if (restartTimerRef.current !== null) {
-      window.clearTimeout(restartTimerRef.current);
-      restartTimerRef.current = null;
-    }
-    listeningActiveRef.current = false;
-    setListening(false);
-    const session = streamRef.current;
-    streamRef.current = null;
-    session?.stop();
-    // Manual stop still sends whatever was captured so far.
-    if (currentTranscript().trim()) {
-      finishVoiceTurn("manual");
-    } else {
-      resetTranscript();
-    }
-  }, [currentTranscript, finishVoiceTurn, resetTranscript]);
-
-  const startListening = useCallback(() => {
-    if (listeningActiveRef.current) return;
-    if (
-      speakingRef.current ||
-      thinkingRef.current ||
-      Boolean(chatAbortRef.current) ||
-      greetingTimeoutRef.current !== null
-    ) {
-      bargeIn();
-    }
-    setError(null);
-    listeningActiveRef.current = true;
-    awaitingSpeechRef.current = true;
-    silenceStartAtRef.current = 0;
-    resetTranscript();
-    setListening(true);
-    startStream();
-  }, [bargeIn, resetTranscript, startStream]);
-
-  const handleMicClick = useCallback(() => {
-    // Pressing the mic while Basanti is speaking/thinking stops her instantly
-    // and keeps listening on; otherwise it toggles continuous listening.
-    if (
-      speakingRef.current ||
-      thinkingRef.current ||
-      Boolean(chatAbortRef.current) ||
-      greetingTimeoutRef.current !== null
-    ) {
-      bargeIn();
-      if (!listeningActiveRef.current) startListening();
-      return;
-    }
-    if (listeningActiveRef.current) {
-      stopListening();
-      return;
-    }
-    startListening();
-  }, [bargeIn, startListening, stopListening]);
-
-  useEffect(() => {
-    void prefetchDeepgramToken();
-  }, [prefetchDeepgramToken]);
-
+  // Stop the call and clear timers when leaving the dashboard.
   useEffect(() => {
     return () => {
-      if (restartTimerRef.current !== null) window.clearTimeout(restartTimerRef.current);
-      restartTimerRef.current = null;
+      callActiveRef.current = false;
       if (silenceTimerRef.current !== null) window.clearTimeout(silenceTimerRef.current);
       silenceTimerRef.current = null;
-      streamRef.current?.stop();
-      streamRef.current = null;
+      if (pulseTimerRef.current) window.clearTimeout(pulseTimerRef.current);
+      for (const st of activeCallsRef.current.values()) {
+        for (const t of st.timers) window.clearTimeout(t);
+      }
+      activeCallsRef.current.clear();
+      const client = agentRef.current;
+      agentRef.current = null;
+      client?.stop();
     };
   }, []);
-
-  // ---- Google connection state (sidebar widget + tool gating) ----
-  useEffect(() => afterMainScreen(() => {
-    void fetch("/api/google/status", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((j) => setGoogleStatus({ connected: Boolean(j?.connected), email: j?.email ?? null }))
-      .catch(() => setGoogleStatus({ connected: false, email: null }));
-    // Re-read on OAuth return (?google=connected).
-  }), []);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const q = new URLSearchParams(window.location.search).get("google");
-    if (!q) return;
-    window.history.replaceState({}, "", "/app");
-    if (q === "connected") setGoogleStatus((s) => ({ connected: true, email: s?.email ?? null }));
-    else if (q.startsWith("error:")) setError(`Google sign-in failed: ${decodeURIComponent(q.slice(6))}`);
-  }, []);
-
-  const router = useRouter();
-  const logout = useCallback(async () => {
-    try {
-      await fetch("/api/auth", { method: "DELETE" });
-    } catch {
-      /* ignore */
-    }
-    router.replace("/login");
-  }, [router]);
 
   // Text direction follows the typed script: Urdu/Arabic -> RTL, English -> LTR.
   const inputDir = /[\u0590-\u08FF]/.test(text) ? "rtl" : "ltr";
+
+  const statusLabel =
+    agentStatus === "connecting"
+      ? "Connecting…"
+      : agentStatus === "reconnecting"
+        ? "Reconnecting…"
+        : speaking
+          ? "Speaking…"
+          : thinking
+            ? "Thinking…"
+            : listening
+              ? "Listening…"
+              : agentStatus === "error"
+                ? "Connection error"
+                : "Tap Play to start";
 
   return (
     <main className="app-shell">
@@ -1578,7 +1935,7 @@ export default function Home() {
           />
         </aside>
 
-        {/* ===== CENTER COLUMN: hero Basanti + status / mic / waveform dock ===== */}
+        {/* ===== CENTER COLUMN: hero Basanti + status / Play-Stop / waveform dock ===== */}
         <section
           className="col-center flex flex-col gap-3 min-h-0"
           data-speaking={speaking ? "1" : "0"}
@@ -1591,34 +1948,34 @@ export default function Home() {
           </div>
 
           <div className="hero-dock glass glass-glow shrink-0">
-            <div className={`avatar-status avatar-status--${avatarState}`}>
-              {speaking
-                ? "Speaking…"
-                : thinking
-                  ? "Thinking…"
-                  : listening
-                    ? "Listening…"
-                    : "Ready"}
-            </div>
-            {liveTranscript && (
-              <div className="hero-transcript" dir="auto" aria-live="polite">
-                {liveTranscript}
-              </div>
-            )}
+            <div className={`avatar-status avatar-status--${avatarState}`}>{statusLabel}</div>
             <div className="hero-dock-controls">
-              {/* Mic */}
+              {/* Play / Stop — one button for the whole call */}
               <button
-                onClick={handleMicClick}
+                type="button"
+                onClick={() => { if (callActive) stopCall(); else void startCall(); }}
                 className={`mic-btn shrink-0 w-12 h-12 rounded-full flex items-center justify-center text-lg transition-transform active:scale-95 ${
-                  listening ? "mic-btn--live" : ""
+                  callActive ? "mic-btn--live" : ""
                 }`}
-                aria-label={listening ? "Stop listening" : "Speak"}
+                aria-label={callActive ? "Stop call" : "Start call"}
+                title={callActive ? "Stop" : "Play"}
               >
-                {listening ? (
+                {callActive ? (
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
                 ) : (
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3" /><path d="M5 11a7 7 0 0 0 14 0" /><line x1="12" y1="18" x2="12" y2="22" /><line x1="8" y1="22" x2="16" y2="22" /></svg>
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.52.85l10.5-6.5a1 1 0 0 0 0-1.7L9.52 4.65A1 1 0 0 0 8 5.5z" /></svg>
                 )}
+              </button>
+
+              {/* Listen language toggle */}
+              <button
+                type="button"
+                onClick={toggleUrdu}
+                className="px-2.5 py-1 rounded-full border border-[var(--neon-cyan)]/50 text-[var(--neon-cyan)] text-[11px] font-medium hover:bg-[var(--neon-cyan)]/15 transition-colors"
+                aria-pressed={urdu}
+                title="Listen language (English flux-general-en / Urdu nova-3)"
+              >
+                {urdu ? "اردو" : "EN"}
               </button>
 
               {/* Waveform */}
@@ -1639,7 +1996,7 @@ export default function Home() {
           </div>
         </section>
 
-        {/* ===== RIGHT COLUMN: clock + chat (messages scroll, input + Send at bottom) ===== */}
+        {/* ===== RIGHT COLUMN: clock + chat (messages scroll, input at bottom) ===== */}
         <aside className={`col-right flex flex-col gap-3 min-h-0 ${chatCollapsed ? "col-right--collapsed" : ""} ${showTodo ? "" : "mobile-hidden"}`}>
           {chatCollapsed ? (
             /* Collapsed: show the full past-chat list so old chats stay reachable */
@@ -1698,14 +2055,25 @@ export default function Home() {
               {turns.length === 0 && !thinking && (
                 <div className="m-auto flex flex-col items-center gap-2 text-center" dir="ltr">
                   <p className="text-xs opacity-45">
-                    Try: "Aaj mosam kaisa hai?" · "kal 6 baje reminder" · "plan my day"
+                    Try: "What&apos;s the weather?" · "Add a task for 6pm" · "Plan my day"
                   </p>
                 </div>
               )}
               {turns.map((t, i) => {
-                const { urdu, roman } = t.who === "basanti" ? splitRoman(t.text) : { urdu: t.text, roman: "" };
-                // Display Roman only (Urdu script is kept for TTS, hidden on screen).
-                const display = roman || urdu;
+                if (t.resultId) {
+                  return (
+                    <ResultCard
+                      key={`${t.resultId}-${i}`}
+                      resultId={t.resultId}
+                      title={t.resultTitle || "Result"}
+                      content={t.resultContent || ""}
+                      summary={t.resultSummary}
+                      pdfUrl={t.pdfUrl}
+                      pdfBusy={pdfBusyId === t.resultId}
+                      onMakePdf={(id) => { void makePdfForResult(id); }}
+                    />
+                  );
+                }
                 return (
                 <div
                   key={i}
@@ -1716,7 +2084,7 @@ export default function Home() {
                   }`}
                   dir="auto"
                 >
-                  {display}
+                  {t.text}
                   {t.streaming && <span className="stream-caret inline-block w-1.5 h-3.5 ml-1 align-middle bg-[var(--neon-cyan)]" />}
                 </div>
                 );
@@ -1755,38 +2123,21 @@ export default function Home() {
               </div>
             )}
 
-            {/* Input + Send pinned to the bottom of the chat */}
+            {/* Typed input pinned to the bottom (Enter submits, text-only, no Send button) */}
             <form
               className="chat-composer shrink-0 flex items-center gap-2 px-2.5 py-2 min-w-0"
               onSubmit={(e) => {
                 e.preventDefault();
-                // Stop recording and send its transcript, or send typed text
-                // when no mic turn is recording. Typed messages are text-mode:
-                // streamed text only, never spoken.
-                if (text.trim()) void send(text, { source: "text" });
-                else if (listeningActiveRef.current) stopListening();
+                if (text.trim()) void sendTyped(text);
               }}
             >
               <input
                 value={text}
-                onChange={(e) => {
-                  if (speaking) bargeIn();
-                  setText(e.target.value);
-                }}
-                onFocus={() => {
-                  if (speaking) bargeIn();
-                }}
-                placeholder="Type here..."
+                onChange={(e) => setText(e.target.value)}
+                placeholder="Type a message and press Enter..."
                 dir={inputDir}
                 className="flex-1 min-w-0 rounded-full px-3.5 py-2 bg-black/30 outline-none border border-[var(--neon-purple)]/30 focus:border-[var(--neon-cyan)]/60 transition-colors text-[13px]"
               />
-              <button
-                type="submit"
-                disabled={!text.trim()}
-                className="composer-send shrink-0 px-4 py-2 rounded-full bg-gradient-to-r from-[var(--neon-purple)] to-[var(--neon-cyan)] text-white font-semibold text-[13px] transition-all disabled:opacity-50 disabled:cursor-not-allowed enabled:hover:brightness-110 enabled:shadow-[0_0_16px_rgba(124,92,255,0.45)]"
-              >
-                Send →
-              </button>
             </form>
           </div>
             </>
@@ -1800,4 +2151,3 @@ export default function Home() {
 function Dot() {
   return <span className="w-2 h-2 rounded-full bg-[var(--neon-cyan)] animate-bounce [animation-delay:-0.3s]" />;
 }
-
