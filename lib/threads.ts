@@ -1,5 +1,7 @@
 "use client";
 
+import type { ActivityRun } from "@/lib/activity";
+
 export type Msg = {
   who: "you" | "basanti";
   text: string;
@@ -14,6 +16,8 @@ export type Msg = {
   resultSummary?: string;
   resultSources?: { title: string; url: string }[];
   pdfUrl?: string;
+  // Live activity steps for a tool run (shown in chat, never spoken).
+  activity?: ActivityRun;
 };
 
 export type Thread = {

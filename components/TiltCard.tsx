@@ -11,7 +11,7 @@ export default function TiltCard({
   title,
   children,
 }: {
-  icon: string;
+  icon: React.ReactNode;
   title: string;
   children: React.ReactNode;
 }) {

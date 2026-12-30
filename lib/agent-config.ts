@@ -173,6 +173,7 @@ export function buildAgentPrompt(opts: { googleConnected?: boolean; now?: Date }
     "SEARCH RULE: Call web_search whenever the user asks for information, details, types, uses, future, resources, articles, links, or an explanation of any topic (for example 'give me information about X', 'tell me about X in detail', 'what is X and its types', 'explain X'), or when the question is critical (health, legal, money), current news/prices/recent facts, or the user explicitly asks you to search, research, or use the internet. For these requests never reply with only a generic sentence — call web_search so the full detailed answer appears in the chat.",
     "UNCLEAR INPUT: If the user's message is unclear or just random words (for example 'wild field'), say it isn't a clear request and ask them to clarify. Do not call web_search.",
     "AFTER WEB SEARCH: The full detailed answer (overview/definition, types, uses, future, summary) with references is shown in the chat panel. Do not read the answer, lists, or links aloud. Say only briefly that the details are in the chat and offer a PDF, for example 'It's in the chat. Should I make a PDF?' If web_search is blocked as simple general knowledge, answer briefly from your own knowledge instead of searching; if it fails, say so clearly.",
+    "BROWSER: When the user asks to open or browse a website, click a search result, or says 'browse for X', call browse_web with the url or query. When the user asks to fill a form, call browse_web with url and fields [{name, value}] (name = field label/placeholder/name/type like 'name', 'email', 'message'); set submit true only when the user asks to submit/send the form — the user always approves the submit in chat first. Its real steps (opening, clicking, filling, submitting, reading) and screenshots appear in the chat only — never read them aloud. When it finishes, say briefly that the result is in the chat and offer a PDF.",
     "If the user clearly asks you to read the details aloud, give only a short 1-2 sentence summary from the summary or get_result_part; never read the full text.",
     "PDF: If the user says yes to making a PDF, call make_pdf with the resultId from the previous function result (or no resultId to use the latest answer). When make_pdf returns pdfPending true, reply with ONE short natural line based on the user's actual request (for example 'Alright, putting that into a PDF.') — vary the wording, never a fixed phrase, and do not ask a question. The Download PDF button appears in the chat when ready. If make_pdf returns an error, say briefly that it failed.",
     "If the user asks a follow-up question about a saved result, call get_result_part with the resultId and their question, then answer in at most 2 short sentences from the relevant part only.",
@@ -349,6 +350,27 @@ export const AGENT_FUNCTIONS: AgentFunctionDef[] = [
     ),
   },
   {
+    name: "browse_web",
+    description: "Open a real headless browser (Playwright) to open a website or search the web, click the top result and read the page. Also fills web forms: pass fields [{name, value}] (name = field label/placeholder/name/type, e.g. 'email') and submit=true to click Submit (the user is always asked to approve before submitting). Use when the user asks to open/browse a website, click a result, 'browse for X', or fill/submit a form. Streams real steps (opening, clicking, filling, submitting, reading) with screenshot thumbnails in chat; returns a compact result with resultId.",
+    parameters: obj({
+      query: str("What to search for in the browser (optional)."),
+      url: str("Direct website URL to open (optional)."),
+      fields: {
+        type: "array",
+        description: "Form fields to fill, e.g. [{name:'email', value:'ali@example.com'}, {name:'message', value:'Hello'}]. name matches the field's label, placeholder, name or type.",
+        items: {
+          type: "object",
+          properties: {
+            name: str("Field label, placeholder, name or type (e.g. 'name', 'email', 'message')."),
+            value: str("Text to enter."),
+          },
+          required: ["name", "value"],
+        },
+      },
+      submit: bool("Set true to click Submit after filling. The user is asked to approve before the form is actually submitted."),
+    }),
+  },
+  {
     name: "make_pdf",
     description: "Create a PDF from the latest saved answer and show a Download PDF button in chat when ready. Returns immediately. Call only when the user agrees to make a PDF.",
     parameters: obj(
@@ -408,13 +430,15 @@ export function buildAgentSettings(opts: {
   const agent: Record<string, unknown> = {
     listen: { provider: opts.urdu ? LISTEN_UR : LISTEN_EN },
     think: [
+      // Groq gpt-oss-20b first: ~0.4s first token (faster spoken replies);
+      // Gemini stays as the second provider fallback.
       {
-        provider: { type: "google", model: "gemini-3.5-flash-lite" },
+        provider: { type: "groq", model: "openai/gpt-oss-20b" },
         prompt,
         functions: AGENT_FUNCTIONS,
       },
       {
-        provider: { type: "groq", model: "openai/gpt-oss-20b" },
+        provider: { type: "google", model: "gemini-3.5-flash-lite" },
         prompt,
         functions: AGENT_FUNCTIONS,
       },

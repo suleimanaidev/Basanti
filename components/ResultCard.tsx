@@ -135,6 +135,10 @@ function renderMarkdown(md: string): ReactNode[] {
   return out;
 }
 
+export function MarkdownBody({ content }: { content: string }) {
+  return <div className="result-body flex flex-col gap-0.5">{renderMarkdown(content)}</div>;
+}
+
 export default function ResultCard({ resultId, title, content, summary, pdfUrl, pdfBusy, onMakePdf }: Props) {
   return (
     <div
@@ -164,9 +168,7 @@ export default function ResultCard({ resultId, title, content, summary, pdfUrl, 
           ) : null}
         </div>
       </div>
-      <div className="result-body flex flex-col gap-0.5">
-        {renderMarkdown(content || summary || title)}
-      </div>
+      <MarkdownBody content={content || summary || title} />
       {summary && !content.toLowerCase().includes(summary.toLowerCase()) && (
         <div className="text-[11px] opacity-50" dir="auto">{summary}</div>
       )}

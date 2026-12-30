@@ -11,17 +11,27 @@
  *  - a subtle grid floor perspective
  *  - corner HUD brackets
  */
-export default function TechOverlay({ className }: { className?: string }) {
+export default function TechOverlay({
+  className,
+  noRings = false,
+}: {
+  className?: string;
+  noRings?: boolean;
+}) {
   return (
     <div className={className} aria-hidden="true">
       {/* perspective grid floor */}
       <div className="tech-grid" />
 
-      {/* rotating orbital rings */}
-      <div className="tech-orbit-bloom" />
-      <div className="tech-orbit tech-orbit--1" />
-      <div className="tech-orbit tech-orbit--2" />
-      <div className="tech-orbit tech-orbit--3" />
+      {/* rotating orbital rings (hidden when rendered separately by AvatarRings) */}
+      {!noRings && (
+        <>
+          <div className="tech-orbit-bloom" />
+          <div className="tech-orbit tech-orbit--1" />
+          <div className="tech-orbit tech-orbit--2" />
+          <div className="tech-orbit tech-orbit--3" />
+        </>
+      )}
 
       {/* sweeping scan line */}
       <div className="tech-scan" />

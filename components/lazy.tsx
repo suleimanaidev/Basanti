@@ -68,7 +68,7 @@ export function LazyEffectsToggle({ compact = false }: { compact?: boolean }) {
     <Suspense
       fallback={
         <span
-          className={`fx-toggle-btn${compact ? " fx-toggle-btn--compact" : ""}`}
+          className={`holo-toggle${compact ? " holo-toggle--compact" : ""}`}
           aria-hidden="true"
         />
       }
@@ -78,10 +78,16 @@ export function LazyEffectsToggle({ compact = false }: { compact?: boolean }) {
   );
 }
 
-export function LazyTechOverlay({ className }: { className?: string }) {
+export function LazyTechOverlay({
+  className,
+  noRings = false,
+}: {
+  className?: string;
+  noRings?: boolean;
+}) {
   return (
     <Suspense fallback={<div className={className} aria-hidden="true" />}>
-      <TechOverlay className={className} />
+      <TechOverlay className={className} noRings={noRings} />
     </Suspense>
   );
 }
@@ -91,7 +97,7 @@ export function LazyTiltCard({
   title,
   children,
 }: {
-  icon: string;
+  icon: ReactNode;
   title: string;
   children: ReactNode;
 }) {

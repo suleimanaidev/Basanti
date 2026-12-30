@@ -12,7 +12,8 @@
  */
 import { getGeminiApiKey, getGroqApiKey, getTavilyApiKey } from "@/lib/env";
 import { GEMINI_TEXT_MODELS } from "@/lib/gemini-models";
-import { generateGroqOnce, GROQ_MODELS, type GroqMessage } from "@/lib/groq";
+import type { GroqMessage } from "@/lib/groq";
+import { GROQ_CHAT_URL } from "@/lib/groq";
 import {
   isGeminiCoolingDown,
   isGeminiQuotaStatus,
@@ -21,6 +22,7 @@ import {
   simulatedGeminiStatus,
 } from "@/lib/llm-router";
 import { checkSearchQuery, logSearchGate } from "@/lib/search-gate";
+import type { ActivityEvent } from "@/lib/activity";
 
 export type WebSearchOutput = {
   ok: boolean;
@@ -200,51 +202,152 @@ type LlmOneResult =
   | { ok: true; text: string }
   | { ok: false; status: number; detail: string };
 
-async function callGeminiOnce(
+/** Fast Groq model order for long answers (low TTFT first). */
+const ANSWER_GROQ_MODELS = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"] as const;
+
+/** Stream a Gemini answer, forwarding each text chunk to onDelta. */
+async function streamGeminiAnswer(
   model: string,
   key: string,
-  userContent: string
+  userContent: string,
+  onDelta: (text: string) => void
 ): Promise<LlmOneResult> {
   const simulated = simulatedGeminiStatus();
   if (simulated) return { ok: false, status: simulated, detail: "Simulated Gemini failure." };
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${key}`;
   try {
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         system_instruction: { parts: [{ text: ANSWER_INSTRUCTION }] },
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: userContent }],
-          },
-        ],
+        contents: [{ role: "user", parts: [{ text: userContent }] }],
         generationConfig: { temperature: 0.4, maxOutputTokens: 4096 },
       }),
-      signal: AbortSignal.timeout(35000),
+      signal: AbortSignal.timeout(60000),
     });
-    if (!res.ok) {
+    if (!res.ok || !res.body) {
       return { ok: false, status: res.status, detail: (await res.text().catch(() => "")).slice(0, 300) };
     }
-    const data = await res.json().catch(() => null);
-    const parts = data?.candidates?.[0]?.content?.parts;
-    const text = Array.isArray(parts)
-      ? parts.map((p: { text?: string }) => (typeof p?.text === "string" ? p.text : "")).join("").trim()
-      : "";
-    if (!text) return { ok: false, status: 502, detail: "Empty response from Gemini." };
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    let text = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const line of lines) {
+        const s = line.trim();
+        if (!s.startsWith("data:")) continue;
+        const raw = s.slice(5).trim();
+        if (!raw || raw === "[DONE]") continue;
+        let obj: any;
+        try {
+          obj = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        const parts = obj?.candidates?.[0]?.content?.parts;
+        if (!Array.isArray(parts)) continue;
+        for (const p of parts) {
+          if (typeof p?.text === "string" && p.text) {
+            text += p.text;
+            onDelta(p.text);
+          }
+        }
+      }
+    }
+    if (!text.trim()) return { ok: false, status: 502, detail: "Empty response from Gemini." };
     return { ok: true, text };
   } catch (e) {
     return { ok: false, status: 0, detail: e instanceof Error ? e.message : String(e) };
   }
 }
 
-/** Mandatory LLM step: Gemini first, Groq fallback (shared routing policy). */
+/** Stream a Groq (OpenAI-compatible) answer, forwarding each text chunk to onDelta. */
+async function streamGroqAnswer(
+  model: string,
+  key: string,
+  messages: GroqMessage[],
+  onDelta: (text: string) => void
+): Promise<LlmOneResult> {
+  const payload: Record<string, unknown> = {
+    model,
+    messages,
+    stream: true,
+    temperature: 0.4,
+    max_tokens: 4096,
+    ...(model.startsWith("openai/gpt-oss-") ? { reasoning_effort: "low" } : {}),
+  };
+  try {
+    const res = await fetch(GROQ_CHAT_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(60000),
+    });
+    if (!res.ok || !res.body) {
+      return { ok: false, status: res.status, detail: (await res.text().catch(() => "")).slice(0, 300) };
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    let text = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const line of lines) {
+        const s = line.trim();
+        if (!s.startsWith("data:")) continue;
+        const raw = s.slice(5).trim();
+        if (!raw || raw === "[DONE]") continue;
+        let obj: any;
+        try {
+          obj = JSON.parse(raw);
+        } catch {
+          continue;
+        }
+        const c = obj?.choices?.[0]?.delta?.content;
+        if (typeof c === "string" && c) {
+          text += c;
+          onDelta(c);
+        }
+      }
+    }
+    if (!text.trim()) return { ok: false, status: 502, detail: "Empty response from Groq." };
+    return { ok: true, text };
+  } catch (e) {
+    return { ok: false, status: 0, detail: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * Mandatory LLM step: streams the answer token by token.
+ * Groq (fast low-TTFT models) first for speed, then Gemini streaming fallback.
+ */
 async function writeAnswer(
   question: string,
-  sourcesBlock: string
+  sourcesBlock: string,
+  onDelta: (text: string) => void
 ): Promise<{ ok: true; text: string; provider: string; model: string } | { ok: false; error: string }> {
   const t0 = Date.now();
+  let firstDeltaAt = 0;
+  let emitted = false;
+  const push = (d: string) => {
+    if (!d) return;
+    if (!firstDeltaAt) {
+      firstDeltaAt = Date.now() - t0;
+      console.log(`[web-search] answer first token in ${firstDeltaAt}ms`);
+    }
+    emitted = true;
+    onDelta(d);
+  };
   const today = new Intl.DateTimeFormat("en-US", {
     timeZone: "Asia/Karachi",
     weekday: "long",
@@ -257,15 +360,33 @@ async function writeAnswer(
   const groqKey = getGroqApiKey();
   let lastDetail = "";
 
-  if (geminiKey && !isGeminiCoolingDown()) {
+  if (groqKey) {
+    const messages: GroqMessage[] = [
+      { role: "system", content: ANSWER_INSTRUCTION },
+      { role: "user", content: userContent },
+    ];
+    for (const model of ANSWER_GROQ_MODELS) {
+      const g = await streamGroqAnswer(model, groqKey, messages, push);
+      if (g.ok) {
+        console.log(`[web-search] answer via groq ${model} in ${Date.now() - t0}ms`);
+        return { ok: true, text: g.text, provider: "groq", model };
+      }
+      lastDetail = `${g.status} ${g.detail}`.trim();
+      if (emitted) break; // partial answer already streamed — do not duplicate
+      if (g.status === 401 || g.status === 403) break;
+    }
+  }
+
+  if (geminiKey && !isGeminiCoolingDown() && !emitted) {
     outer: for (const model of GEMINI_TEXT_MODELS) {
       for (let attempt = 0; attempt < 2; attempt++) {
-        const r = await callGeminiOnce(model, geminiKey, userContent);
+        const r = await streamGeminiAnswer(model, geminiKey, userContent, push);
         if (r.ok) {
           console.log(`[web-search] answer via gemini ${model} in ${Date.now() - t0}ms`);
           return { ok: true, text: r.text, provider: "gemini", model };
         }
         lastDetail = `${r.status} ${r.detail}`.trim();
+        if (emitted) break outer;
         if (isGeminiQuotaStatus(r.status)) {
           markGeminiQuotaCooldown();
           break outer;
@@ -273,32 +394,6 @@ async function writeAnswer(
         if (r.status === 401 || r.status === 403) break outer;
         if (isGeminiTransientStatus(r.status) && attempt === 0) continue;
         break; // try the next Gemini model
-      }
-    }
-  }
-
-  if (groqKey) {
-    const messages: GroqMessage[] = [
-      { role: "system", content: ANSWER_INSTRUCTION },
-      {
-        role: "user",
-        content: userContent,
-      },
-    ];
-    for (const model of GROQ_MODELS) {
-      const g = await generateGroqOnce(model, groqKey, messages, undefined, {
-        maxTokens: 2048,
-        temperature: 0.4,
-      });
-      if (g.ok) {
-        const text = String(g.data?.choices?.[0]?.message?.content ?? "").trim();
-        if (text) {
-          console.log(`[web-search] answer via groq ${model} in ${Date.now() - t0}ms`);
-          return { ok: true, text, provider: "groq", model };
-        }
-      } else {
-        lastDetail = `${g.status} ${g.detail}`.trim();
-        if (g.status === 401 || g.status === 403) break;
       }
     }
   }
@@ -380,15 +475,44 @@ function plainSummary(content: string): string {
   return first.slice(0, 200);
 }
 
-export async function searchWeb(query: string, opts: { detailed?: boolean } = {}): Promise<WebSearchOutput> {
+export async function searchWeb(
+  query: string,
+  opts: { detailed?: boolean; onEvent?: (ev: ActivityEvent) => void; userRequest?: string } = {}
+): Promise<WebSearchOutput> {
   const q = query.trim();
   const detailed = opts.detailed !== false;
-  if (!q) return { ok: false, title: "Web search", summary: "", content: "", sources: [], error: "No search query." };
+  const emit = (ev: ActivityEvent) => {
+    try {
+      opts.onEvent?.(ev);
+    } catch {
+      /* listener failed — never break the search */
+    }
+  };
+  const searchLabel = "Searching the web";
+  const searchDetail = q ? `"${q}"` : undefined;
+  if (!q) {
+    emit({ type: "step", id: "search", status: "error", label: searchLabel, error: "No search query." });
+    return { ok: false, title: "Web search", summary: "", content: "", sources: [], error: "No search query." };
+  }
 
   // ENFORCED IN CODE: every search call is checked and logged.
-  const gate = checkSearchQuery(q);
+  let gate = checkSearchQuery(q);
+  // If the model shortened an explicit user request (e.g. the user said
+  // "search the internet for superintelligence" and the query is just
+  // "superintelligence"), the user's own wording allows the search.
+  if (!gate.allowed && opts.userRequest && opts.userRequest.trim()) {
+    const userGate = checkSearchQuery(opts.userRequest);
+    if (userGate.allowed) {
+      gate = {
+        allowed: true,
+        category: userGate.category,
+        reason: `user request allows search (${userGate.reason})`,
+      };
+    }
+  }
   logSearchGate(gate, q);
   if (!gate.allowed) {
+    emit({ type: "step", id: "search", status: "error", label: searchLabel, detail: searchDetail, error: gate.reason });
     return {
       ok: false,
       blocked: true,
@@ -401,19 +525,41 @@ export async function searchWeb(query: string, opts: { detailed?: boolean } = {}
     };
   }
 
+  emit({ type: "step", id: "search", status: "running", label: searchLabel, detail: searchDetail });
   const t0 = Date.now();
   const t = await tavilySearch(q, detailed);
-  if (!t.ok) return { ok: false, title: q, summary: "", content: "", sources: [], error: t.error };
+  if (!t.ok) {
+    emit({ type: "step", id: "search", status: "error", label: searchLabel, detail: searchDetail, error: t.error });
+    return { ok: false, title: q, summary: "", content: "", sources: [], error: t.error };
+  }
+  emit({ type: "step", id: "search", status: "done", label: searchLabel, detail: searchDetail });
+
+  const hosts = Array.from(
+    new Set(t.results.map((r) => siteName(String(r.url || ""))).filter((h) => h && h !== "source"))
+  );
+  const readLabel = `Reading ${t.results.length} source${t.results.length === 1 ? "" : "s"}`;
+  const readDetail = hosts.slice(0, 4).join(", ") + (hosts.length > 4 ? ` +${hosts.length - 4} more` : "");
+  emit({ type: "step", id: "sources", status: "running", label: readLabel, detail: readDetail });
   const { block, sources } = buildSourcesBlock(t.results);
   if (!block) {
-    return { ok: false, title: q, summary: "", content: "", sources: [], error: "Search results had no readable page text." };
+    const err = "Search results had no readable page text.";
+    emit({ type: "step", id: "sources", status: "error", label: readLabel, detail: readDetail, error: err });
+    return { ok: false, title: q, summary: "", content: "", sources: [], error: err };
   }
+  emit({ type: "step", id: "sources", status: "done", label: readLabel, detail: readDetail });
   console.log(`[web-search] tavily ${t.results.length} results, ${block.length} chars in ${Date.now() - t0}ms`);
 
-  const ans = await writeAnswer(q, block);
-  if (!ans.ok) return { ok: false, title: q, summary: "", content: "", sources, error: ans.error };
+  const writeLabel = "Writing the answer";
+  emit({ type: "step", id: "write", status: "running", label: writeLabel });
+  const ans = await writeAnswer(q, block, (text) => emit({ type: "delta", text }));
+  if (!ans.ok) {
+    emit({ type: "step", id: "write", status: "error", label: writeLabel, error: ans.error });
+    return { ok: false, title: q, summary: "", content: "", sources, error: ans.error };
+  }
+  emit({ type: "step", id: "write", status: "done", label: writeLabel });
   const content = postProcessAnswer(ans.text, q, sources);
   if (!content) {
+    emit({ type: "step", id: "write", status: "error", label: writeLabel, error: "The AI model returned an empty answer." });
     return { ok: false, title: q, summary: "", content: "", sources, error: "The AI model returned an empty answer." };
   }
 

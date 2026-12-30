@@ -12,6 +12,17 @@ import {
 } from "../components/lazy";
 // Avatar is above the fold and the LCP element — keep it immediate.
 import BasantiAvatar from "../components/BasantiAvatar";
+import AvatarRings from "../components/AvatarRings";
+import {
+  IconVoice,
+  IconMic,
+  IconDuplex,
+  IconSchedule,
+  IconChat,
+  IconTodo,
+  IconWeather,
+  IconBrowser,
+} from "../components/icons";
 
 export const metadata: Metadata = {
   title: "Basanti — Voice Assistant",
@@ -21,27 +32,27 @@ export const metadata: Metadata = {
 
 const FLOAT_CARDS = [
   {
-    icon: "◉",
+    icon: <IconVoice size={22} />,
     title: "Live Voice Call",
     body: "Press Play once and talk like a phone call. She listens continuously, replies instantly, and you can interrupt her any time.",
   },
   {
-    icon: "◷",
+    icon: <IconSchedule size={22} />,
     title: "Scheduled Tasks She Performs",
     body: "Tell her a date and time. She runs the task herself at that moment and reports the result.",
   },
   {
-    icon: "✉",
+    icon: <IconChat size={22} />,
     title: "Chat Threads",
     body: "Keep several conversations, rename or delete them, and switch context without losing history.",
   },
   {
-    icon: "☑",
+    icon: <IconTodo size={22} />,
     title: "To-Do Agent",
     body: "Add, schedule, and tick off tasks by voice. Overdue items are surfaced automatically.",
   },
   {
-    icon: "☀",
+    icon: <IconWeather size={22} />,
     title: "Weather + Day Planning",
     body: "Ask about the weather and plan your day around it — all by voice.",
   },
@@ -49,32 +60,32 @@ const FLOAT_CARDS = [
 
 const FEATURES = [
   {
-    ic: "◉",
+    ic: <IconMic size={22} />,
     title: "Natural Voice Conversation",
     body: "Speak in English or switch listening to Urdu. Press Play once and talk — no clunky push-to-talk, and you can interrupt her mid-sentence.",
   },
   {
-    ic: "✦",
+    ic: <IconDuplex size={22} />,
     title: "Hands-Free & Full Duplex",
     body: "Basanti keeps listening after every reply. If you go quiet, she follows up on the current topic once or twice.",
   },
   {
-    ic: "☑",
+    ic: <IconTodo size={22} />,
     title: "To-Do & Tasks Agent",
     body: "Ask Basanti to add, schedule, or tick off tasks. Overdue items are surfaced automatically.",
   },
   {
-    ic: "✉",
+    ic: <IconChat size={22} />,
     title: "Chat Threads",
     body: "Keep multiple conversations, rename or delete them, and switch context without losing history.",
   },
   {
-    ic: "◷",
+    ic: <IconSchedule size={22} />,
     title: "Scheduled Tasks She Performs",
     body: "Tell Basanti a date and time. She performs the task herself when the time comes and reports back.",
   },
   {
-    ic: "◎",
+    ic: <IconBrowser size={22} />,
     title: "Runs In Your Browser",
     body: "No install. Open the link, allow the mic, and start talking. Speech recognition works in modern browsers.",
   },
@@ -121,8 +132,7 @@ export default function LandingPage() {
         </div>
         <div className="login-nav-actions">
           <LazyEffectsToggle compact />
-          <Link href="/login" className="login-signin-pill">Sign In</Link>
-          <Link href="/login" className="landing-btn landing-btn--primary" style={{ padding: "0.55rem 1.1rem", fontSize: "0.9rem" }}>Open Basanti</Link>
+          <Link href="/login" prefetch={true} className="login-signin-pill">Sign In</Link>
         </div>
       </nav>
 
@@ -133,7 +143,7 @@ export default function LandingPage() {
 
         <div className="landing-hero-text">
           <span className="landing-eyebrow">◉ Real-time voice assistant</span>
-          <h1 className="landing-title">Bolo. Basanti Sunegi.<br />Kaam Karegi.</h1>
+          <h1 className="landing-title">Meet Basanti —<br />Your Personal<br />Voice Assistant</h1>
           <p className="landing-title-ur" dir="rtl">بولو۔ بسنتی سنے گی۔ کام کرے گی۔</p>
           <p className="landing-lead">
             Basanti is an Urdu + English voice assistant who manages your to-do list and
@@ -141,15 +151,18 @@ export default function LandingPage() {
             she listens, understands, and replies by voice.
           </p>
           <div className="landing-cta">
-            <Link href="/login" className="landing-btn landing-btn--primary">Start Talking</Link>
+            <Link href="/login" prefetch={true} className="landing-btn landing-btn--primary">Start Talking</Link>
             <a href="#features" className="landing-btn landing-btn--ghost">See Features</a>
           </div>
         </div>
 
         {/* Right visual: Basanti avatar in glowing ring + glass feature cards below */}
         <div className="landing-hero-visual">
-          <LazyTechOverlay className="tech-overlay tech-overlay--avatar" />
-          <BasantiAvatar state="idle" size={300} />
+          <LazyTechOverlay className="tech-overlay tech-overlay--avatar" noRings />
+          <div className="avatar-rings-wrap">
+            <AvatarRings />
+            <BasantiAvatar state="idle" size={300} />
+          </div>
           <div className="landing-hero-cards">
             {FLOAT_CARDS.slice(0, 4).map((c) => (
               <LazyTiltCard key={c.title} icon={c.icon} title={c.title}>

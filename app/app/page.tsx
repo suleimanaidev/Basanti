@@ -8,8 +8,16 @@ import { LazyEffectsToggle, LazyTechOverlay } from "@/components/lazy";
 import { SpeakQueue } from "@/lib/speak-queue";
 import { AgentClient, type AgentContextItem, type AgentFunctionCall } from "@/lib/agent-client";
 import { buildCapabilitiesMarkdown } from "@/lib/agent-config";
-import { checkSearchQuery, logSearchGate } from "@/lib/search-gate";
 import ResultCard from "@/components/ResultCard";
+import ActivityCard from "@/components/ActivityCard";
+import {
+  applyActivityEvent,
+  finishActivityRun,
+  type ActivityEvent,
+  type ActivityKind,
+  type ActivityRun,
+} from "@/lib/activity";
+import { isEventStreamResponse, readActivityStream } from "@/lib/activity-client";
 
 import type { Lang } from "@/lib/lang";
 import { fetchWeather, type Weather } from "@/lib/weather";
@@ -93,6 +101,7 @@ type Turn = {
   resultSummary?: string;
   resultSources?: ResultSource[];
   pdfUrl?: string;
+  activity?: ActivityRun;
 };
 
 // A write-action waiting for the user's Approve/Cancel (Google send/edit/delete or task edit/delete).
@@ -152,6 +161,8 @@ function describeCall(name: string, args: Record<string, unknown>): string {
       return "looking through Google Drive files";
     case "web_search":
       return "researching this online";
+    case "browse_web":
+      return "browsing the web for you";
     case "make_pdf":
       return "putting that into a PDF";
     case "list_tasks":
@@ -263,6 +274,13 @@ export default function Home() {
   // Running agent function calls: id -> cancellation state + timers (2s ack, 10s progress).
   const activeCallsRef = useRef<Map<string, { cancelled: boolean; timers: number[] }>>(new Map());
   const activeFunctionCountRef = useRef(0);
+
+  // Live activity runs (one per tool invocation). Stored in a ref for synchronous
+  // reads by tool code and mirrored into turns/threads for rendering + history.
+  type ActivityEntry = { run: ActivityRun; threadId: string | null; cancelled: boolean; abort: AbortController };
+  const activityRunsRef = useRef<Map<string, ActivityEntry>>(new Map());
+  const activitySeqRef = useRef(0);
+  const deltaTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   // Last real user request (drives the natural waiting line) and the opening
   // phrases of the last 10 replies (never repeat one).
   const lastUserTextRef = useRef("");
@@ -352,7 +370,7 @@ export default function Home() {
       who: m.who, text: m.text, provider: m.provider, model: m.model,
       resultId: m.resultId, resultKind: m.resultKind, resultTitle: m.resultTitle,
       resultContent: m.resultContent, resultSummary: m.resultSummary,
-      resultSources: m.resultSources, pdfUrl: m.pdfUrl,
+      resultSources: m.resultSources, pdfUrl: m.pdfUrl, activity: m.activity,
     }));
     turnsRef.current = next;
     setTurns(next);
@@ -440,6 +458,160 @@ export default function Home() {
     });
   }, [commitThreads]);
 
+  // ---- Live activity runs (real tool steps streamed from the server) ----
+  const writeActivity = useCallback((runId: string, next: ActivityRun) => {
+    const entry = activityRunsRef.current.get(runId);
+    if (!entry) return;
+    entry.run = next;
+    setTurns((cur) => {
+      const nextTurns = cur.map((t) => (t.activity && t.activity.id === runId ? { ...t, activity: next } : t));
+      turnsRef.current = nextTurns;
+      return nextTurns;
+    });
+    const tid = entry.threadId;
+    if (tid) {
+      commitThreads(threadsRef.current.map((th) =>
+        th.id === tid
+          ? {
+              ...th,
+              messages: th.messages.map((m) => (m.activity && m.activity.id === runId ? { ...m, activity: next } : m)),
+              updatedAt: Date.now(),
+            }
+          : th
+      ));
+    }
+  }, [commitThreads]);
+
+  const beginActivity = useCallback((
+    kind: ActivityKind,
+    titles: { running: string; done: string; error: string; cancel: string }
+  ): { id: string; signal: AbortSignal } => {
+    const id = `act-${Date.now().toString(36)}-${++activitySeqRef.current}`;
+    const run: ActivityRun = {
+      id,
+      kind,
+      runningTitle: titles.running,
+      doneTitle: titles.done,
+      errorTitle: titles.error,
+      cancelTitle: titles.cancel,
+      steps: [],
+      status: "running",
+      startedAt: Date.now(),
+    };
+    const abort = new AbortController();
+    activityRunsRef.current.set(id, { run, threadId: activeThreadIdRef.current, cancelled: false, abort });
+    appendThreadMessage("basanti", "", { activity: run });
+    return { id, signal: abort.signal };
+  }, [appendThreadMessage]);
+
+  const pushActivityEvent = useCallback((runId: string, ev: ActivityEvent) => {
+    const entry = activityRunsRef.current.get(runId);
+    if (!entry || entry.cancelled) return;
+    if (ev.type === "delta") {
+      if (typeof ev.text !== "string" || !ev.text) return;
+      entry.run = applyActivityEvent(entry.run, ev);
+      // Throttle streaming text repaints (~12 fps) so token deltas stay smooth.
+      if (!deltaTimersRef.current.has(runId)) {
+        const timer = setTimeout(() => {
+          deltaTimersRef.current.delete(runId);
+          const e = activityRunsRef.current.get(runId);
+          if (!e || e.cancelled) return;
+          setTurns((cur) => {
+            const nextTurns = cur.map((t) => (t.activity && t.activity.id === runId ? { ...t, activity: e.run } : t));
+            turnsRef.current = nextTurns;
+            return nextTurns;
+          });
+        }, 80);
+        deltaTimersRef.current.set(runId, timer);
+      }
+      return;
+    }
+    writeActivity(runId, applyActivityEvent(entry.run, ev));
+  }, [writeActivity]);
+
+  const endActivity = useCallback((
+    runId: string,
+    status: "done" | "error" | "cancelled",
+    opts: { meta?: string; error?: string } = {}
+  ) => {
+    const entry = activityRunsRef.current.get(runId);
+    if (!entry) return;
+    if (entry.cancelled && status !== "cancelled") return;
+    if (status === "cancelled") entry.cancelled = true;
+    const timer = deltaTimersRef.current.get(runId);
+    if (timer) {
+      clearTimeout(timer);
+      deltaTimersRef.current.delete(runId);
+    }
+    writeActivity(runId, { ...finishActivityRun(entry.run, status, opts), streamText: undefined });
+  }, [writeActivity]);
+
+  const cancelActivities = useCallback((onlyIds?: Set<string>) => {
+    for (const [id, entry] of activityRunsRef.current) {
+      if (entry.run.status !== "running") continue;
+      if (onlyIds && !onlyIds.has(id)) continue;
+      entry.cancelled = true;
+      try {
+        entry.abort.abort();
+      } catch {
+        /* ignore */
+      }
+      const timer = deltaTimersRef.current.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        deltaTimersRef.current.delete(id);
+      }
+      writeActivity(id, { ...finishActivityRun(entry.run, "cancelled"), streamText: undefined });
+    }
+  }, [writeActivity]);
+
+  /** POST a streaming tool endpoint and apply its real SSE step events. */
+  const streamRequest = useCallback(async (
+    url: string,
+    body: Record<string, unknown>,
+    runId: string,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; result?: Record<string, unknown>; error?: string; blocked?: boolean; category?: string }> => {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({ ...body, stream: true }),
+      signal,
+    });
+    if (!res.ok || !isEventStreamResponse(res)) {
+      const j = await res.json().catch(() => ({}));
+      const err = typeof j?.error === "string" ? j.error : `Request failed (${res.status}).`;
+      const entry = activityRunsRef.current.get(runId);
+      if (entry && entry.run.steps.length === 0) {
+        pushActivityEvent(runId, { type: "step", id: "request", status: "error", label: entry.run.runningTitle, error: err });
+      }
+      return { ok: false, error: err };
+    }
+    let result: Record<string, unknown> | undefined;
+    let error: string | undefined;
+    let blocked: boolean | undefined;
+    let category: string | undefined;
+    await readActivityStream(res, (ev) => {
+      if (ev.type === "result") {
+        result = (ev.data && typeof ev.data === "object" ? ev.data : {}) as Record<string, unknown>;
+        pushActivityEvent(runId, ev);
+      } else if (ev.type === "error") {
+        error = ev.error;
+        blocked = ev.blocked;
+        category = ev.category;
+        pushActivityEvent(runId, ev);
+      } else {
+        pushActivityEvent(runId, ev);
+      }
+    });
+    if (activityRunsRef.current.get(runId)?.cancelled) {
+      return { ok: false, error: "Cancelled." };
+    }
+    if (result && result.ok !== false) return { ok: true, result };
+    const err = error || (result && typeof result.error === "string" ? result.error : "Request failed.");
+    return { ok: false, error: err, blocked, category };
+  }, [pushActivityEvent]);
+
   // Save a long result server-side and show it straight in the chat panel.
   // The voice agent only ever receives the compact {status, summary, message, resultId}.
   const presentResult = useCallback(async (input: {
@@ -507,12 +679,26 @@ export default function Home() {
     }
   }, []);
 
-  // Create a PDF from the saved answer. The server POST returns immediately
-  // (generation runs in the background); poll until ready, then show the
-  // Download PDF button on the card. No new search or LLM call.
-  const makePdfForResult = useCallback(async (resultId: string): Promise<{ ok: boolean; resultId?: string; downloadUrl?: string; error?: string }> => {
+  // Create a PDF from the saved answer. The server streams the real PDF job
+  // steps (Creating PDF → done/error); the Download PDF button appears on the
+  // card when ready. No new search or LLM call.
+  const makePdfForResult = useCallback(async (
+    resultId: string,
+    opts: { activityId?: string } = {}
+  ): Promise<{ ok: boolean; resultId?: string; downloadUrl?: string; error?: string }> => {
     const rid = resultId || latestResultIdRef.current;
     if (!rid) return { ok: false, error: "No saved answer to convert." };
+    let actId = opts.activityId;
+    if (!actId) {
+      actId = beginActivity("pdf", {
+        running: "Creating PDF",
+        done: "Created PDF",
+        error: "PDF failed",
+        cancel: "PDF cancelled",
+      }).id;
+    }
+    const runId = actId;
+    const signal = activityRunsRef.current.get(runId)?.abort.signal;
     setPdfBusyId(rid);
     const applyReady = (downloadUrl: string) => {
       setTurns((cur) => {
@@ -530,36 +716,79 @@ export default function Home() {
       }
     };
     try {
-      const res = await fetch(`/api/results/${encodeURIComponent(rid)}/pdf`, { method: "POST" });
+      const res = await fetch(`/api/results/${encodeURIComponent(rid)}/pdf`, {
+        method: "POST",
+        headers: { Accept: "text/event-stream" },
+        signal,
+      });
+      if (res.ok && isEventStreamResponse(res)) {
+        let finalData: Record<string, unknown> | undefined;
+        await readActivityStream(res, (ev) => {
+          if (ev.type === "result") {
+            finalData = (ev.data && typeof ev.data === "object" ? ev.data : {}) as Record<string, unknown>;
+            pushActivityEvent(runId, ev);
+          } else {
+            pushActivityEvent(runId, ev);
+          }
+        });
+        if (activityRunsRef.current.get(runId)?.cancelled) {
+          return { ok: false, error: "Cancelled." };
+        }
+        if (finalData && typeof finalData.downloadUrl === "string") {
+          applyReady(finalData.downloadUrl);
+          endActivity(runId, "done");
+          return { ok: true, resultId: rid, downloadUrl: finalData.downloadUrl };
+        }
+        const err = typeof finalData?.error === "string" ? finalData.error : "PDF generation failed.";
+        endActivity(runId, "error", { error: err });
+        return { ok: false, error: err };
+      }
+      // Non-stream fallback (JSON + status polling).
       const j = await res.json().catch(() => ({}));
       if (!res.ok || !j?.ok) {
-        return { ok: false, error: typeof j?.error === "string" ? j.error : "PDF generation failed." };
+        const err = typeof j?.error === "string" ? j.error : "PDF generation failed.";
+        endActivity(runId, "error", { error: err });
+        return { ok: false, error: err };
       }
       if (j.status === "ready" && typeof j.downloadUrl === "string") {
         applyReady(String(j.downloadUrl));
+        endActivity(runId, "done");
         return { ok: true, resultId: rid, downloadUrl: String(j.downloadUrl) };
       }
-      // Poll the background job until the PDF is ready (typically ~3 seconds).
       const deadline = Date.now() + 35000;
       while (Date.now() < deadline) {
+        if (activityRunsRef.current.get(runId)?.cancelled) {
+          return { ok: false, error: "Cancelled." };
+        }
         await new Promise((r) => setTimeout(r, 600));
         const sr = await fetch(`/api/results/${encodeURIComponent(rid)}/pdf?status=1`, { cache: "no-store" });
         const sj = await sr.json().catch(() => ({}));
         if (sj?.status === "ready" && typeof sj.downloadUrl === "string") {
           applyReady(String(sj.downloadUrl));
+          endActivity(runId, "done");
           return { ok: true, resultId: rid, downloadUrl: String(sj.downloadUrl) };
         }
         if (sj?.status === "error") {
-          return { ok: false, error: typeof sj.error === "string" ? sj.error : "PDF generation failed." };
+          const err = typeof sj.error === "string" ? sj.error : "PDF generation failed.";
+          endActivity(runId, "error", { error: err });
+          return { ok: false, error: err };
         }
       }
+      endActivity(runId, "error", { error: "PDF generation timed out." });
       return { ok: false, error: "PDF generation timed out." };
     } catch (e) {
-      return { ok: false, error: String(e).slice(0, 160) };
+      const cancelled = (e as { name?: string })?.name === "AbortError" || activityRunsRef.current.get(runId)?.cancelled;
+      if (cancelled) {
+        endActivity(runId, "cancelled");
+        return { ok: false, error: "Cancelled." };
+      }
+      const err = String(e).slice(0, 160);
+      endActivity(runId, "error", { error: err });
+      return { ok: false, error: err };
     } finally {
       setPdfBusyId(null);
     }
-  }, [commitThreads]);
+  }, [beginActivity, endActivity, pushActivityEvent, commitThreads]);
 
   // ---- Weather ----
   const CITY_KEY = "basanti:city";
@@ -641,19 +870,46 @@ export default function Home() {
 
   // Executes a Google tool call; write ops pass through the Approve/Cancel
   // gate (card click or spoken yes/no) and only hit the server for real after
-  // the user approves.
+  // the user approves. Real server steps are streamed into the chat activity.
   const runGoogleTool = useCallback(async (op: string, args: Record<string, unknown>, callId?: string): Promise<Record<string, unknown>> => {
-    const prepare = await fetch("/api/google/tools", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ op, args }),
-    });
-    const prepared = await prepare.json().catch(() => ({ error: "Google request failed." }));
+    const kind: ActivityKind = op.includes("email") ? "gmail" : op.includes("event") ? "calendar" : "drive";
+    const titles =
+      op === "list_emails"
+        ? { running: "Checking Gmail", done: "Checked Gmail", error: "Gmail check failed", cancel: "Gmail check cancelled" }
+        : op === "read_email"
+          ? { running: "Reading email", done: "Read email", error: "Could not read email", cancel: "Email read cancelled" }
+          : op === "send_email"
+            ? { running: "Preparing email", done: "Prepared email", error: "Email failed", cancel: "Email cancelled" }
+            : op === "list_events"
+              ? { running: "Checking Google Calendar", done: "Checked Google Calendar", error: "Calendar check failed", cancel: "Calendar check cancelled" }
+              : op.includes("event")
+                ? { running: "Preparing calendar change", done: "Prepared calendar change", error: "Calendar change failed", cancel: "Calendar change cancelled" }
+                : { running: "Looking in Google Drive", done: "Checked Google Drive", error: "Drive check failed", cancel: "Drive check cancelled" };
+    const act = beginActivity(kind, titles);
+    const r = await streamRequest("/api/google/tools", { op, args }, act.id, act.signal);
+    if (!r.ok || !r.result) {
+      return { ok: false, error: r.error || "Google request failed." };
+    }
+    const prepared = r.result;
+    const meta =
+      op === "list_events" && Array.isArray(prepared.events)
+        ? `${prepared.events.length} event${prepared.events.length === 1 ? "" : "s"}`
+        : op === "list_emails" && Array.isArray(prepared.messages)
+          ? `${prepared.messages.length} email${prepared.messages.length === 1 ? "" : "s"}`
+          : op === "list_files" && Array.isArray(prepared.files)
+            ? `${prepared.files.length} file${prepared.files.length === 1 ? "" : "s"}`
+            : op === "drive_folder"
+              ? `${prepared.totalFiles ?? 0} files, ${prepared.videoCount ?? 0} videos`
+              : op === "read_email"
+                ? "1 email"
+                : undefined;
+
     if (prepared.needsConfirmation && prepared.actionId) {
+      endActivity(act.id, "done", { meta: "waiting for approval" });
       const approved = await askConfirm({
-        actionId: prepared.actionId,
+        actionId: String(prepared.actionId),
         op,
-        title: prepared.summary || op,
+        title: typeof prepared.summary === "string" ? prepared.summary : op,
         detail:
           op === "send_email"
             ? "This email will be sent from your Gmail account."
@@ -669,16 +925,54 @@ export default function Home() {
         }).catch(() => {});
         return { ok: false, cancelled: true, message: "The user cancelled this action." };
       }
-      const done = await fetch("/api/google/confirm", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ actionId: prepared.actionId }),
-      });
-      const result = await done.json().catch(() => ({ ok: false, error: "Confirmation request failed." }));
-      return result;
+      const applyTitles =
+        op === "send_email"
+          ? { running: "Sending email", done: "Sent email", error: "Sending failed", cancel: "Sending cancelled" }
+          : { running: "Updating calendar", done: "Updated calendar", error: "Update failed", cancel: "Update cancelled" };
+      const act2 = beginActivity(kind, applyTitles);
+      try {
+        const done = await fetch("/api/google/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+          body: JSON.stringify({ actionId: prepared.actionId, stream: true }),
+          signal: act2.signal,
+        });
+        let result: Record<string, unknown> = { ok: false, error: "Confirmation request failed." };
+        if (done.ok && isEventStreamResponse(done)) {
+          await readActivityStream(done, (ev) => {
+            if (ev.type === "result") {
+              result = (ev.data && typeof ev.data === "object" ? ev.data : result) as Record<string, unknown>;
+              pushActivityEvent(act2.id, ev);
+            } else {
+              pushActivityEvent(act2.id, ev);
+            }
+          });
+        } else {
+          result = await done.json().catch(() => result);
+        }
+        if (activityRunsRef.current.get(act2.id)?.cancelled) {
+          return { ok: false, cancelled: true, message: "Cancelled." };
+        }
+        if (result && result.ok !== false) {
+          endActivity(act2.id, "done");
+        } else {
+          endActivity(act2.id, "error", { error: typeof result?.error === "string" ? result.error : "The change failed." });
+        }
+        return result;
+      } catch (e) {
+        const cancelled = (e as { name?: string })?.name === "AbortError" || activityRunsRef.current.get(act2.id)?.cancelled;
+        if (cancelled) {
+          endActivity(act2.id, "cancelled");
+          return { ok: false, cancelled: true, message: "Cancelled." };
+        }
+        const err = String(e).slice(0, 160);
+        endActivity(act2.id, "error", { error: err });
+        return { ok: false, error: err };
+      }
     }
+    endActivity(act.id, "done", { meta });
     return prepared;
-  }, [askConfirm]);
+  }, [askConfirm, beginActivity, endActivity, pushActivityEvent, streamRequest]);
 
   // ---- Tool execution (client-side; todos/weather live here) ----
   const executeTool = useCallback(async (call: ToolCall): Promise<Record<string, unknown>> => {
@@ -990,56 +1284,198 @@ export default function Home() {
       case "web_search": {
         const query = String(a.query ?? "").trim();
         if (!query) return { status: "error", summary: "No search query.", message: "No search query." };
-        // ENFORCED IN CODE: every search call is checked and logged before any network request.
-        const gate = checkSearchQuery(query);
-        logSearchGate(gate, query);
-        if (!gate.allowed) {
-          return {
-            status: "blocked",
-            blocked: true,
-            category: gate.category,
-            summary: gate.reason,
-            message:
-              gate.category === "unclear"
-                ? "The request is unclear. Tell the user it isn't a clear request and ask them to clarify. Do not search."
-                : "This is simple/general knowledge. Answer directly from your own knowledge in 1-2 short sentences without searching.",
-          };
-        }
+        const act = beginActivity("web_search", {
+          running: "Searching the web",
+          done: "Searched the web",
+          error: "Web search failed",
+          cancel: "Web search cancelled",
+        });
         try {
-          const res = await fetch("/api/web-search", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ query, detailed: a.detailed !== false }),
-          });
-          const data = await res.json().catch(() => ({}));
-          if (!data?.ok || typeof data.resultId !== "string") {
-            const msg = typeof data?.error === "string" ? data.error : "Web search failed.";
-            if (data?.blocked) {
-              return {
-                status: "blocked",
-                blocked: true,
-                category: data.category,
-                summary: msg,
-                message: "This request does not need a web search. Answer directly from your own knowledge, or if it is unclear, ask the user to clarify.",
-              };
-            }
-            // Show the error in chat, never raw snippets.
-            appendThreadMessage("basanti", `Search failed: ${msg}`);
+          const r = await streamRequest(
+            "/api/web-search",
+            { query, detailed: a.detailed !== false, userRequest: lastUserTextRef.current || undefined },
+            act.id,
+            act.signal
+          );
+          if (r.blocked) {
+            return {
+              status: "blocked",
+              blocked: true,
+              category: r.category,
+              summary: r.error || "Search blocked.",
+              message:
+                r.category === "unclear"
+                  ? "The request is unclear. Tell the user it isn't a clear request and ask them to clarify. Do not search."
+                  : "This is simple/general knowledge. Answer directly from your own knowledge in 1-2 short sentences without searching.",
+            };
+          }
+          if (!r.ok || !r.result || typeof r.result.resultId !== "string") {
+            const msg = r.error || "Web search failed.";
             return { status: "error", summary: msg, message: msg };
           }
+          const data = r.result;
+          const sources = Array.isArray(data.sources) ? (data.sources as ResultSource[]) : [];
+          endActivity(act.id, "done", { meta: `${sources.length} source${sources.length === 1 ? "" : "s"}` });
           const p = await presentResult({
             kind: "web_search",
             title: String(data.title ?? query),
             summary: String(data.summary ?? ""),
             content: String(data.content ?? ""),
-            sources: Array.isArray(data.sources) ? data.sources : [],
-            resultId: data.resultId,
+            sources,
+            resultId: String(data.resultId),
           });
           if (!p) return { status: "error", summary: "I could not save the answer.", message: "I could not save the answer." };
-          return compactResult(String(data.summary ?? ""), p.resultId, { count: data.count ?? 0 });
+          return compactResult(String(data.summary ?? ""), p.resultId, { count: data.count ?? sources.length });
         } catch (e) {
+          const cancelled = (e as { name?: string })?.name === "AbortError" || activityRunsRef.current.get(act.id)?.cancelled;
+          if (cancelled) {
+            endActivity(act.id, "cancelled");
+            return { status: "cancelled", summary: "Cancelled.", message: "Cancelled." };
+          }
           const msg = `Web search failed: ${String(e).slice(0, 80)}`;
-          appendThreadMessage("basanti", `Search failed: ${msg}`);
+          endActivity(act.id, "error", { error: msg });
+          return { status: "error", summary: msg, message: msg };
+        }
+      }
+      case "browse_web": {
+        const query = String(a.query ?? "").trim();
+        const url = String(a.url ?? "").trim();
+        const rawFields = Array.isArray(a.fields) ? a.fields : [];
+        const fields = rawFields
+          .map((f) => {
+            const o = (f && typeof f === "object" ? f : {}) as Record<string, unknown>;
+            const name = typeof o.name === "string" ? o.name.trim() : typeof o.label === "string" ? o.label.trim() : "";
+            const value = o.value !== undefined && o.value !== null ? String(o.value) : "";
+            return { name, value };
+          })
+          .filter((f) => f.name && f.value.length > 0);
+        const submit = a.submit === true && fields.length > 0;
+        if (!query && !url) return { status: "error", summary: "No URL or search query.", message: "No URL or search query." };
+
+        const presentBrowse = async (data: Record<string, unknown>, actId: string, metaSuffix?: string) => {
+          const title = String(data.title ?? "Web page").trim() || "Web page";
+          const pageUrl = String(data.url ?? url ?? "").trim();
+          const rawText = String(data.text ?? "").trim();
+          let host = "";
+          try {
+            host = new URL(pageUrl).hostname.replace(/^www\./, "");
+          } catch {
+            host = "";
+          }
+          const paragraphs = rawText
+            .split("\n")
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .join("\n\n")
+            .slice(0, 5000);
+          const lines = [`# ${title}`];
+          if (pageUrl) lines.push(`[${pageUrl}](${pageUrl})`);
+          lines.push("", paragraphs || "The page had no readable text.");
+          const filled = Array.isArray(data.filled) ? (data.filled as Array<Record<string, unknown>>) : [];
+          if (filled.length) {
+            lines.push("", "## Filled fields");
+            for (const f of filled) lines.push(`- ${String(f.field ?? "field")}: ${String(f.value ?? "")}`);
+          }
+          const summary = `Read "${title.slice(0, 80)}"${host ? ` on ${host}` : ""}.`;
+          endActivity(actId, "done", { meta: metaSuffix || host || "1 page" });
+          const p = await presentResult({
+            kind: "browser",
+            title: `Browsed: ${title}`,
+            summary,
+            content: lines.join("\n").trim(),
+            sources: pageUrl ? [{ title, url: pageUrl }] : [],
+          });
+          if (!p) return { status: "error", summary: "I could not save the page.", message: "I could not save the page." };
+          return compactResult(summary, p.resultId, { title, url: pageUrl });
+        };
+
+        const act = beginActivity("browser", {
+          running: "Browsing the web",
+          done: "Browsed the web",
+          error: "Browsing failed",
+          cancel: "Browsing cancelled",
+        });
+        try {
+          const r = await streamRequest("/api/browser", { query, url, fields, submit }, act.id, act.signal);
+          if (!r.ok || !r.result) {
+            const msg = r.error || "Browsing failed.";
+            return { status: "error", summary: msg, message: msg };
+          }
+          const data = r.result as Record<string, unknown>;
+          if (data.needsConfirmation && data.actionId) {
+            const actionId = String(data.actionId);
+            const summaryText = String(data.summary ?? "Submit form");
+            endActivity(act.id, "done", { meta: "waiting for approval" });
+            const approved = await askConfirm(
+              {
+                actionId,
+                op: "submit_form",
+                title: summaryText,
+                detail: "The form is filled in the browser. Approve to click Submit.",
+              },
+              call.id
+            );
+            if (!approved) {
+              await fetch("/api/browser/confirm", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ actionId, cancel: true }),
+              }).catch(() => {});
+              return { status: "cancelled", summary: "Cancelled.", message: "The user cancelled the form submission." };
+            }
+            const act2 = beginActivity("browser", {
+              running: "Submitting form",
+              done: "Submitted form",
+              error: "Submit failed",
+              cancel: "Submit cancelled",
+            });
+            try {
+              const done = await fetch("/api/browser/confirm", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+                body: JSON.stringify({ actionId, stream: true }),
+                signal: act2.signal,
+              });
+              let result: Record<string, unknown> = { ok: false, error: "Confirmation request failed." };
+              if (done.ok && isEventStreamResponse(done)) {
+                await readActivityStream(done, (ev) => {
+                  if (ev.type === "result") {
+                    result = (ev.data && typeof ev.data === "object" ? ev.data : result) as Record<string, unknown>;
+                  }
+                  pushActivityEvent(act2.id, ev);
+                });
+              } else {
+                result = await done.json().catch(() => result);
+              }
+              if (activityRunsRef.current.get(act2.id)?.cancelled) {
+                return { status: "cancelled", summary: "Cancelled.", message: "Cancelled." };
+              }
+              if (result && result.ok !== false) {
+                return await presentBrowse(result, act2.id, "form submitted");
+              }
+              const msg = typeof result?.error === "string" ? result.error : "Submitting the form failed.";
+              endActivity(act2.id, "error", { error: msg });
+              return { status: "error", summary: msg, message: msg };
+            } catch (e) {
+              const cancelled = (e as { name?: string })?.name === "AbortError" || activityRunsRef.current.get(act2.id)?.cancelled;
+              if (cancelled) {
+                endActivity(act2.id, "cancelled");
+                return { status: "cancelled", summary: "Cancelled.", message: "Cancelled." };
+              }
+              const msg = `Submitting the form failed: ${String(e).slice(0, 80)}`;
+              endActivity(act2.id, "error", { error: msg });
+              return { status: "error", summary: msg, message: msg };
+            }
+          }
+          return await presentBrowse(data, act.id, fields.length ? (submit ? "filled" : "form filled") : undefined);
+        } catch (e) {
+          const cancelled = (e as { name?: string })?.name === "AbortError" || activityRunsRef.current.get(act.id)?.cancelled;
+          if (cancelled) {
+            endActivity(act.id, "cancelled");
+            return { status: "cancelled", summary: "Cancelled.", message: "Cancelled." };
+          }
+          const msg = `Browsing failed: ${String(e).slice(0, 80)}`;
+          endActivity(act.id, "error", { error: msg });
           return { status: "error", summary: msg, message: msg };
         }
       }
@@ -1048,9 +1484,15 @@ export default function Home() {
         if (!rid) {
           return { status: "error", summary: "No saved answer to make a PDF from.", message: "No saved answer to make a PDF from." };
         }
+        const act = beginActivity("pdf", {
+          running: "Creating PDF",
+          done: "Created PDF",
+          error: "PDF failed",
+          cancel: "PDF cancelled",
+        });
         // Return immediately: PDF generation runs in the background and the
-        // Download PDF button appears on the card when ready.
-        void makePdfForResult(rid).then(async (r) => {
+        // real steps + Download PDF button appear in the chat when ready.
+        void makePdfForResult(rid, { activityId: act.id }).then(async (r) => {
           if (!callActiveRef.current || waitingRef.current) return;
           // Natural, LLM-written completion line (never a fixed script).
           const action = r.ok
@@ -1119,7 +1561,7 @@ export default function Home() {
       default:
         return { ok: false, error: `Unknown tool: ${call.name}` };
     }
-  }, [commitTodos, runGoogleTool, askConfirm, presentResult, makePdfForResult, appendThreadMessage, requestAckLine]);
+  }, [commitTodos, runGoogleTool, askConfirm, presentResult, makePdfForResult, appendThreadMessage, requestAckLine, beginActivity, endActivity, streamRequest]);
 
   // ---- Scheduled task runner (Asia/Karachi) ----
   // Checks every 10s for tasks whose scheduledAt has passed. Each due task is
@@ -1370,6 +1812,7 @@ export default function Home() {
     }
 
     const startedAt = performance.now();
+    const activityBefore = new Set(activityRunsRef.current.keys());
     let result: Record<string, unknown>;
     try {
       result = await Promise.race([
@@ -1380,6 +1823,13 @@ export default function Home() {
       ]);
     } catch (e) {
       result = { ok: false, error: String(e).slice(0, 200) };
+    }
+    if (result.timedOut) {
+      // Stop any activity spinner that this timed-out call left running.
+      const created = new Set(
+        [...activityRunsRef.current.keys()].filter((id) => !activityBefore.has(id))
+      );
+      if (created.size) cancelActivities(created);
     }
 
     for (const t of state.timers) window.clearTimeout(t);
@@ -1403,7 +1853,7 @@ export default function Home() {
     else pushLog("info", `function ${call.name} finished in ${Math.round(performance.now() - startedAt)}ms`);
     const ok = agentRef.current?.sendFunctionCallResponse(call.id, call.name, JSON.stringify(result), call.thought_signature);
     if (!ok) pushLog("error", `function ${call.name}: could not send response (agent not ready)`);
-  }, [executeTool, pushLog, cancelSilenceTimer, resolveConfirm, speakWaitingLine]);
+  }, [executeTool, pushLog, cancelSilenceTimer, resolveConfirm, speakWaitingLine, cancelActivities]);
 
   // ---- Typed text chat: text-only (/api/chat, Gemini -> Groq fallback), no TTS ----
   const sendTyped = useCallback(async (raw: string) => {
@@ -1413,20 +1863,28 @@ export default function Home() {
     setText("");
 
     const history = turnsRef.current
-      .filter((t) => !t.streaming)
+      .filter((t) => !t.streaming && t.text.trim())
       .slice(-6)
       .map((t) => ({ role: t.who === "you" ? "user" : "model", text: t.text }));
     const ctx = buildContext();
+    lastUserTextRef.current = userText;
     appendThreadMessage("you", userText);
     setThinking(true);
 
     const replyId = `typed-${++typedReplyIdRef.current}`;
     const threadId = activeThreadIdRef.current;
-    setTurns((cur) => {
-      const next = [...cur, { who: "basanti" as const, text: "", streaming: true, replyId }];
-      turnsRef.current = next;
-      return next;
-    });
+    // The reply bubble is added lazily when text actually arrives, so live
+    // activity lines and result cards stay ABOVE the answer.
+    let replyTurnAdded = false;
+    const ensureReplyTurn = () => {
+      if (replyTurnAdded) return;
+      replyTurnAdded = true;
+      setTurns((cur) => {
+        const next = [...cur, { who: "basanti" as const, text: "", streaming: true, replyId }];
+        turnsRef.current = next;
+        return next;
+      });
+    };
 
     let fullReply = "";
     let pendingToolCalls: ToolCall[] = [];
@@ -1457,6 +1915,7 @@ export default function Home() {
           }
           if (obj.t === "delta" && typeof obj.text === "string") {
             fullReply += obj.text;
+            ensureReplyTurn();
             setTurns((cur) => cur.map((turn) => (turn.replyId === replyId ? { ...turn, text: fullReply } : turn)));
           } else if (obj.t === "tool_calls" && Array.isArray(obj.calls)) {
             pendingToolCalls = obj.calls as ToolCall[];
@@ -1500,7 +1959,9 @@ export default function Home() {
         );
         const ctx2 = buildContext();
         fullReply = "";
-        setTurns((cur) => cur.map((turn) => (turn.replyId === replyId ? { ...turn, text: "" } : turn)));
+        if (replyTurnAdded) {
+          setTurns((cur) => cur.map((turn) => (turn.replyId === replyId ? { ...turn, text: "" } : turn)));
+        }
         res = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1519,13 +1980,22 @@ export default function Home() {
       }
 
       const finalText = fullReply.trim();
-      setTurns((cur) => {
-        const next = cur
-          .map((turn) => (turn.replyId === replyId ? { ...turn, who: "basanti" as const, text: finalText, streaming: false, provider: servedProvider, model: servedModel } : turn))
-          .filter((turn) => !(turn.replyId === replyId && !finalText));
-        turnsRef.current = next;
-        return next;
-      });
+      if (finalText && !replyTurnAdded) {
+        replyTurnAdded = true;
+        setTurns((cur) => {
+          const next = [...cur, { who: "basanti" as const, text: finalText, streaming: false, replyId, provider: servedProvider, model: servedModel }];
+          turnsRef.current = next;
+          return next;
+        });
+      } else {
+        setTurns((cur) => {
+          const next = cur
+            .map((turn) => (turn.replyId === replyId ? { ...turn, who: "basanti" as const, text: finalText, streaming: false, provider: servedProvider, model: servedModel } : turn))
+            .filter((turn) => !(turn.replyId === replyId && !finalText));
+          turnsRef.current = next;
+          return next;
+        });
+      }
       if (finalText && threadId) {
         const now = Date.now();
         commitThreads(threadsRef.current.map((th) =>
@@ -1559,6 +2029,8 @@ export default function Home() {
     activeCallsRef.current.clear();
     activeFunctionCountRef.current = 0;
     callConfirmsRef.current.clear();
+    // Stop every live activity spinner (in-flight tool requests are aborted).
+    cancelActivities();
     for (const card of [...confirmCardsRef.current]) resolveConfirm(card.actionId, false);
     const client = agentRef.current;
     agentRef.current = null;
@@ -1569,7 +2041,7 @@ export default function Home() {
     setAmplitude(0);
     setAgentStatus("stopped");
     pushLog("info", "call stopped");
-  }, [cancelSilenceTimer, resetSilenceFollowups, resolveConfirm, pushLog]);
+  }, [cancelSilenceTimer, resetSilenceFollowups, resolveConfirm, pushLog, cancelActivities]);
 
   const startCall = useCallback(async () => {
     if (callActiveRef.current) return;
@@ -1745,13 +2217,21 @@ export default function Home() {
   }, [pushLog]);
 
   const router = useRouter();
+  const [loggingOut, setLoggingOut] = useState(false);
   const logout = useCallback(async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
     try {
-      await fetch("/api/auth", { method: "DELETE" });
+      await fetch("/api/auth", { method: "DELETE", cache: "no-store" });
     } catch {
       /* ignore */
     }
     router.replace("/login");
+  }, [router, loggingOut]);
+
+  // Prefetch the login page so logging out is instant.
+  useEffect(() => {
+    router.prefetch("/login");
   }, [router]);
 
   // Auto-scroll the chat to the newest message after each render.
@@ -1905,11 +2385,12 @@ export default function Home() {
           <LazyEffectsToggle />
           <button
             onClick={logout}
-            className="px-3 py-1.5 rounded-full border border-[var(--neon-cyan)]/50 text-[var(--neon-cyan)] text-xs font-medium hover:bg-[var(--neon-cyan)]/15 transition-colors"
+            disabled={loggingOut}
+            className="cursor-pointer px-3 py-1.5 rounded-full border border-[var(--neon-cyan)]/50 text-[var(--neon-cyan)] text-xs font-medium hover:bg-[var(--neon-cyan)]/15 transition-colors disabled:opacity-60"
             aria-label="Log out"
             title="Log out"
           >
-            Logout
+            {loggingOut ? "Logging out…" : "Logout"}
           </button>
         </div>
       </header>
@@ -2060,6 +2541,9 @@ export default function Home() {
                 </div>
               )}
               {turns.map((t, i) => {
+                if (t.activity) {
+                  return <ActivityCard key={`${t.activity.id}-${i}`} run={t.activity} />;
+                }
                 if (t.resultId) {
                   return (
                     <ResultCard
@@ -2092,7 +2576,7 @@ export default function Home() {
               {confirmCards.map((c) => (
                 <div key={c.actionId} className="confirm-card" role="alertdialog" aria-label={`Confirm: ${c.title}`}>
                   <div className="confirm-card-title">
-                    <span aria-hidden="true">⚠</span> Confirm {c.op.startsWith("send") ? "sending" : c.op.startsWith("delete") ? "deleting" : "changing"}
+                    <span aria-hidden="true">⚠</span> Confirm {c.op === "submit_form" ? "submitting" : c.op.startsWith("send") ? "sending" : c.op.startsWith("delete") ? "deleting" : "changing"}
                   </div>
                   <div className="confirm-card-body">{c.title}</div>
                   <div className="confirm-card-detail">{c.detail}</div>
@@ -2106,7 +2590,7 @@ export default function Home() {
                   </div>
                 </div>
               ))}
-              {thinking && turns.every((t) => !t.streaming) && (
+              {thinking && turns.every((t) => !t.streaming) && !turns.some((t) => t.activity?.status === "running") && (
                 <div className="msg-bubble self-start bg-white/5 border border-[var(--neon-cyan)]/25 px-3 py-2 rounded-xl rounded-bl-sm">
                   <span className="inline-flex gap-1">
                     <Dot /> <Dot /> <Dot />

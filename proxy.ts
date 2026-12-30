@@ -47,7 +47,8 @@ export function proxy(request: NextRequest) {
     pathname.startsWith("/api/google") ||
     pathname.startsWith("/api/web-search") ||
     pathname.startsWith("/api/ack") ||
-    pathname.startsWith("/api/results");
+    pathname.startsWith("/api/results") ||
+    pathname.startsWith("/api/browser");
 
   if (!authed) {
     if (isProtectedApi) {

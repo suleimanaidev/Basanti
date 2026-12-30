@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import BasantiAvatar from "../../components/BasantiAvatar";
+import AvatarRings from "../../components/AvatarRings";
 import { LazyEffectsToggle, LazyTechOverlay } from "../../components/lazy";
 
 /**
@@ -32,6 +33,8 @@ export default function LoginClient() {
   // If already logged in, the proxy redirects to /app before this renders,
   // but also check client-side for direct navigation.
   useEffect(() => {
+    // Warm the dashboard route so signing in feels instant.
+    router.prefetch("/app");
     fetch("/api/auth", { cache: "no-store" })
       .then((r) => r.json())
       .then((d) => {
@@ -117,8 +120,11 @@ export default function LoginClient() {
         {/* Left: Basanti visual */}
         <section className="login-visual" aria-hidden="true">
           <div className="login-visual-glow" />
-          <LazyTechOverlay className="tech-overlay tech-overlay--avatar" />
-          <BasantiAvatar state="idle" size={420} />
+          <LazyTechOverlay className="tech-overlay tech-overlay--avatar" noRings />
+          <div className="avatar-rings-wrap">
+            <AvatarRings />
+            <BasantiAvatar state="idle" size={420} />
+          </div>
           <div className="login-visual-tagline">
             <span className="login-visual-wave" aria-hidden="true">〜</span>
             <span>Basanti — your voice, your language</span>
