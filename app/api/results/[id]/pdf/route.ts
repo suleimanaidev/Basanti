@@ -83,7 +83,8 @@ export async function POST(request: Request, ctx: Ctx) {
         }
 
         void startPdfJob(result);
-        const deadline = Date.now() + 45000;
+        // Two browser attempts at up to 45 s each (lib/pdf.ts) plus overhead.
+        const deadline = Date.now() + 120000;
         while (Date.now() < deadline) {
           if (request.signal.aborted) {
             try {

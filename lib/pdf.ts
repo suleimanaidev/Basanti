@@ -196,7 +196,12 @@ function killTree(child: ChildProcess) {
   }
 }
 
-const PDF_TIMEOUT_MS = 15000;
+// 45 s per browser attempt: print-to-pdf of a small local file takes ~2-7 s on
+// a calm machine and ~14 s under normal load, but during heavy parallel work
+// (QA suite, many open Chrome windows) Chrome can stall for 30+ s. Two
+// attempts fit inside the 120 s route deadline below. A genuinely hung
+// browser is still killed so the next browser gets its turn.
+const PDF_TIMEOUT_MS = 45000;
 
 function slugify(s: string): string {
   const slug = s

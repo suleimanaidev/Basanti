@@ -84,6 +84,8 @@ export async function POST(request: Request) {
             sources: r.sources,
           });
           console.log(`[web-search] saved ${saved.id} (${r.provider}/${r.model}, ${saved.content.length} chars)`);
+          // Sources for the activity card's expandable Sources list.
+          emit({ type: "sources", sources: r.sources });
           send({
             type: "result",
             data: {
